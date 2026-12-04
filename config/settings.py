@@ -36,13 +36,17 @@ def env_list(name):
 # SECURITY
 # ============================================================
 
-SECRET_KEY = os.environ.get(
-    "DJANGO_SECRET_KEY",
-    "django-insecure-change-this-before-production",
-)
-
 # Safe default: OFF. Set DJANGO_DEBUG=True in your local .env.
 DEBUG = env_bool("DJANGO_DEBUG", False)
+
+_INSECURE_DEFAULT_KEY = "django-insecure-change-this-before-production"
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", _INSECURE_DEFAULT_KEY)
+
+# Login tokens (JWT), sessions and signed data are all protected by this key. With the
+# public default anyone could forge them, so production refuses to start without a real one.
+if not DEBUG and SECRET_KEY == _INSECURE_DEFAULT_KEY:
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured("Set DJANGO_SECRET_KEY to a long random value when DJANGO_DEBUG is False.")
 
 ENVIRONMENT = os.environ.get("DJANGO_ENVIRONMENT", "development")
 
@@ -108,6 +112,21 @@ MIDDLEWARE = [
 ]
 
 
+# Browser testing of the Flutter app (flutter run -d edge). A native phone app never needs CORS, so this
+# is DEBUG-only and production is unaffected. Needs:  pip install django-cors-headers
+if DEBUG:
+    try:
+        from corsheaders.defaults import default_headers
+    except ImportError:
+        import warnings
+        warnings.warn("django-cors-headers is not installed: the app cannot call this API from a browser.")
+    else:
+        INSTALLED_APPS += ["corsheaders"]
+        MIDDLEWARE.insert(MIDDLEWARE.index("django.middleware.common.CommonMiddleware"), "corsheaders.middleware.CorsMiddleware")
+        CORS_ALLOW_ALL_ORIGINS = True
+        CORS_ALLOW_HEADERS = list(default_headers) + ["idempotency-key"]
+
+
 # ============================================================
 # URLS / TEMPLATES
 # ============================================================
@@ -153,6 +172,26 @@ else:
     CHANNEL_LAYERS = {
         "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"},
     }
+
+
+# ============================================================
+# CACHE
+# Idempotency keys (double-payment protection), WebSocket tickets, rate limits, OTP
+# cooldowns and FX quotes all live in the cache, so every worker must share ONE cache.
+# Redis does that. The per-process fallback is fine for one worker on a dev machine only.
+# ============================================================
+
+if REDIS_URL:
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": REDIS_URL}}
+else:
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    if not DEBUG:
+        import warnings
+        warnings.warn(
+            "REDIS_URL is not set: payment retry protection, rate limits and WebSocket tickets "
+            "only work with a SINGLE worker. Set REDIS_URL before running more than one.",
+            RuntimeWarning,
+        )
 
 
 # ============================================================
@@ -352,8 +391,8 @@ LOGOUT_REDIRECT_URL = "/login/"
 # production: anyone who knows the code can verify ANY phone number with it.
 # Delete this feature once a real SMS provider is live.
 # ============================================================
-
-MASTER_OTP_CODE = os.environ.get("MASTER_OTP_CODE", "")
+# Only honoured when DEBUG is on, or when you explicitly set ALLOW_MASTER_OTP=true.
+MASTER_OTP_CODE = os.environ.get("MASTER_OTP_CODE", "") if (DEBUG or env_bool("ALLOW_MASTER_OTP")) else ""
 
 
 # ============================================================
@@ -370,3 +409,52 @@ LOGGING = {
         "pheral": {"handlers": ["console"], "level": "DEBUG", "propagate": False},
     },
 }
+
+
+from datetime import timedelta
+
+INSTALLED_APPS += ["rest_framework", "rest_framework_simplejwt.token_blacklist"]   # blacklist = real logout
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework_simplejwt.authentication.JWTAuthentication"],
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
+    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.UserRateThrottle"],
+    "DEFAULT_THROTTLE_RATES": {"user": "240/min", "auth": "10/min", "money": "30/min", "sync": "6/min"},
+}
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=60),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+}
+FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON", "")   # service-account JSON as one string
+
+
+# ============================================================
+# SMS (Termii) - sends the OTP codes. Without TERMII_API_KEY no code is delivered.
+# "dnd" is the channel that reaches numbers on Nigeria's Do-Not-Disturb list; it needs an
+# approved sender ID. "generic" works while that approval is pending (may show a random sender).
+# ============================================================
+
+TERMII_API_KEY = os.environ.get("TERMII_API_KEY", "")
+TERMII_SENDER_ID = os.environ.get("TERMII_SENDER_ID", "Pheral")
+TERMII_CHANNEL = os.environ.get("TERMII_CHANNEL", "dnd")
+TERMII_BASE_URL = os.environ.get("TERMII_BASE_URL", "https://api.ng.termii.com")
+
+# Money safety. DAILY_SEND_LIMIT is in naira per user per day; 0 turns it off. Set it for the beta (e.g. 20000).
+DAILY_SEND_LIMIT = os.environ.get("DAILY_SEND_LIMIT", "0")
+# Wallets every user gets (comma separated currency codes that exist and are active in the admin).
+WALLET_CURRENCIES = os.environ.get("WALLET_CURRENCIES", "NGN,USD")
+# Your estimated commission on airtime/data, as a percent of the sale, recorded as revenue (0 = don't record).
+BILL_COMMISSION_PERCENT = os.environ.get("BILL_COMMISSION_PERCENT", "0")
+
+# SMS provider: "auto" (Termii for +234 numbers if configured, Twilio for the rest), "twilio" or "termii".
+SMS_PROVIDER = os.environ.get("SMS_PROVIDER", "auto")
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_MESSAGING_SERVICE_SID = os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "")   # preferred
+TWILIO_FROM_NUMBER = os.environ.get("TWILIO_FROM_NUMBER", "")                         # used if no service SID
+
+# Render's health check hits plain http inside the network; do not redirect it.
+SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]

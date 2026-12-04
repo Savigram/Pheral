@@ -7,6 +7,9 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.utils import timezone
 
+import json, logging, threading
+from django.db import connection
+logger = logging.getLogger("pheral")
 
 # ============================================================
 # HELPERS
@@ -38,6 +41,11 @@ class User(AbstractUser):
     last_seen = models.DateTimeField(null=True, blank=True)
     home_state = models.CharField(max_length=40, blank=True, db_index=True)
     home_city = models.CharField(max_length=60, blank=True)
+    referral_code = models.CharField(max_length=16, unique=True, null=True, blank=True, db_index=True)
+    referred_by = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="referrals")
+    pin_hash = models.CharField(max_length=128, blank=True, default="")
+    pin_failed = models.PositiveSmallIntegerField(default=0)
+    pin_locked_until = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -233,6 +241,7 @@ class PheralTransaction(models.Model):
         REFUND = "refund", "Refund"
         AIRTIME = "airtime", "Airtime"
         DATA = "data", "Data"
+        CARD_FUNDING = "card_funding", "Card Funding"   # views.py already uses this; it was missing
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -352,6 +361,7 @@ class ConversationParticipant(models.Model):
     is_pinned = models.BooleanField(default=False)
     joined_at = models.DateTimeField(auto_now_add=True)
     last_read_at = models.DateTimeField(null=True, blank=True)
+    cleared_at = models.DateTimeField(null=True, blank=True)     # "Clear chat": hide everything before this
 
     class Meta:
         constraints = [
@@ -378,6 +388,8 @@ class Message(models.Model):
         HIRE = "hire", "Hire"
         SYSTEM = "system", "System"
         AGENT = "agent", "Agent"
+        REQUEST = "request", "Payment request"
+        COLLECTION = "collection", "Group collection"
 
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="messages")
     sender = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="messages")
@@ -388,8 +400,21 @@ class Message(models.Model):
     transaction = models.ForeignKey(PheralTransaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
     receipt = models.ForeignKey(Receipt, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
     is_deleted = models.BooleanField(default=False)
+    # Set by the mobile app (one UUID per send). A retry after a dropped connection finds the
+    # first copy instead of posting the message twice.
+    client_id = models.CharField(max_length=64, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sender", "client_id"],
+                condition=~models.Q(client_id=""),
+                name="unique_message_client_id",
+            ),
+        ]
+        indexes = [models.Index(fields=["conversation", "-id"], name="msg_conv_id_desc")]
 
     def __str__(self):
         return f"Message {self.pk}"
@@ -1273,3 +1298,114 @@ class WaitlistEntry(models.Model):
     def __str__(self):
         return self.contact
 
+
+
+
+_fcm = {"ready": False}
+
+
+def send_mobile_push(user_id, title, body="", link=""):
+    raw = getattr(settings, "FIREBASE_CREDENTIALS_JSON", "")
+    tokens = list(PushDevice.objects.filter(user_id=user_id, is_active=True).exclude(platform="web").values_list("token", flat=True))
+    if not raw or not tokens:
+        return
+
+    def run():
+        try:
+            import firebase_admin
+            from firebase_admin import credentials, messaging
+            if not _fcm["ready"]:
+                firebase_admin.initialize_app(credentials.Certificate(json.loads(raw)))
+                _fcm["ready"] = True
+            for t in tokens:
+                try:
+                    messaging.send(messaging.Message(token=t, data={"url": link or ""},
+                        notification=messaging.Notification(title=(title or "Pheral")[:80], body=(body or "")[:140])))
+                except (messaging.UnregisteredError, messaging.SenderIdMismatchError):
+                    PushDevice.objects.filter(token=t).update(is_active=False)
+                except Exception:
+                    logger.exception("fcm send failed")
+        finally:
+            connection.close()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+
+# ============================================================
+# BLOCKS, PAYMENT REQUESTS, GROUP COLLECTIONS
+# ============================================================
+
+class Block(models.Model):
+    """`blocker` does not want to hear from, or pay, or be paid by `blocked`."""
+    blocker = models.ForeignKey(User, on_delete=models.CASCADE, related_name="blocks_made")
+    blocked = models.ForeignKey(User, on_delete=models.CASCADE, related_name="blocks_received")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["blocker", "blocked"], name="unique_block")]
+
+    def __str__(self):
+        return f"{self.blocker_id} blocked {self.blocked_id}"
+
+
+class PaymentRequest(models.Model):
+    """"Send me NGN 2,500 for lunch": a card in a direct chat the other person can pay or decline."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PAID = "paid", "Paid"
+        DECLINED = "declined", "Declined"
+        CANCELLED = "cancelled", "Cancelled"
+
+    requester = models.ForeignKey(User, on_delete=models.CASCADE, related_name="requests_made")
+    payer = models.ForeignKey(User, on_delete=models.CASCADE, related_name="requests_received")
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="payment_requests")
+    amount = models.DecimalField(max_digits=20, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    currency = models.ForeignKey(Currency, on_delete=models.PROTECT, related_name="payment_requests")
+    note = models.CharField(max_length=255, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    message = models.OneToOneField("Message", on_delete=models.SET_NULL, null=True, blank=True, related_name="payment_request")
+    transaction = models.ForeignKey(PheralTransaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="payment_requests")
+    created_at = models.DateTimeField(auto_now_add=True)
+    responded_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Request {self.pk}: {self.requester_id} -> {self.payer_id} {self.amount}"
+
+
+class Collection(models.Model):
+    """A group collection ("Excursion fee, 2,000 each, closes Fri"). Money goes into the group's ledger."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        CLOSED = "closed", "Closed"
+
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="collections")
+    creator = models.ForeignKey(User, on_delete=models.CASCADE, related_name="collections_created")
+    title = models.CharField(max_length=120)
+    amount_each = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)   # null = pay any amount
+    target = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    currency = models.ForeignKey(Currency, on_delete=models.PROTECT, related_name="collections")
+    deadline = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=8, choices=Status.choices, default=Status.OPEN, db_index=True)
+    message = models.OneToOneField("Message", on_delete=models.SET_NULL, null=True, blank=True, related_name="collection")
+    last_reminded_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Collection {self.pk}: {self.title}"
+
+
+class CollectionPayment(models.Model):
+    collection = models.ForeignKey(Collection, on_delete=models.CASCADE, related_name="payments")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="collection_payments")
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    transaction = models.ForeignKey(PheralTransaction, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["collection", "user"])]
+
+    def __str__(self):
+        return f"{self.user_id} paid {self.amount} into collection {self.collection_id}"

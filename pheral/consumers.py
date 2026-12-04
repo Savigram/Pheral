@@ -27,7 +27,57 @@ _PREVIEWS = {
     "file": "📄 Document",
     "payment": "💸 Payment",
     "hire": "💼 Hire request",
+    "request": "💸 Payment request",
+    "collection": "👥 Collection",
 }
+
+
+def _payment_summary(message):
+    """Amount, currency and reference of a payment message, so an app can draw the payment card
+    without a second request. None for ordinary messages."""
+    if not message.transaction_id:
+        return None
+    try:
+        t = message.transaction
+        return {"reference": t.reference, "type": t.transaction_type, "status": t.status,
+                "amount": str(t.amount), "fee": str(t.fee), "currency": t.currency.code, "symbol": t.currency.symbol,
+                "description": t.description or ""}
+    except Exception:
+        logger.exception("Could not summarise payment for message %s", message.pk)
+        return None
+
+
+def _request_summary(message):
+    """State of a payment-request card, read fresh each time so a paid request shows as paid."""
+    if message.message_type != "request":
+        return None
+    try:
+        r = message.payment_request
+    except Exception:
+        return None
+    return {"id": r.pk, "status": r.status, "amount": str(r.amount), "currency": r.currency.code,
+            "symbol": r.currency.symbol, "note": r.note, "requester_id": r.requester_id, "payer_id": r.payer_id}
+
+
+def _collection_summary(message):
+    """Progress of a group collection card (totals only; the paid list has its own endpoint)."""
+    if message.message_type != "collection":
+        return None
+    try:
+        col = message.collection
+        from django.db.models import Count, Sum
+        agg = col.payments.aggregate(total=Sum("amount"), people=Count("user", distinct=True))
+        members = col.conversation.participants.count()
+        return {"id": col.pk, "title": col.title, "status": col.status,
+                "amount_each": str(col.amount_each) if col.amount_each is not None else None,
+                "target": str(col.target) if col.target is not None else None,
+                "currency": col.currency.code, "symbol": col.currency.symbol,
+                "deadline": col.deadline.isoformat() if col.deadline else None,
+                "collected": str(agg["total"] or 0), "paid_count": agg["people"] or 0, "member_count": members,
+                "creator_id": col.creator_id}
+    except Exception:
+        logger.exception("Could not summarise collection for message %s", message.pk)
+        return None
 
 
 def serialize_message(message):
@@ -76,6 +126,11 @@ def serialize_message(message):
         "reply_to_preview": reply_preview,
         "reply_to_sender": reply_sender,
         "reply_to_sender_id": reply_sender_id,
+        "created_iso": message.created_at.isoformat(),
+        "client_id": getattr(message, "client_id", "") or "",
+        "payment": _payment_summary(message),
+        "request": _request_summary(message),
+        "collection": _collection_summary(message),
     }
 
 
@@ -88,12 +143,34 @@ def broadcast_message(message):
     if layer is None:
         return
     try:
+        payload = serialize_message(message)
         async_to_sync(layer.group_send)(
             f"chat_{message.conversation_id}",
-            {"type": "chat_message_event", **serialize_message(message)},
+            {"type": "chat_message_event", **payload},
         )
+        notify_inboxes(message.conversation_id, payload)
     except Exception:
         logger.exception("broadcast_message failed for message %s", message.pk)
+
+
+def inbox_group(user_id):
+    return f"inbox_{user_id}"
+
+
+def notify_inboxes(conversation_id, payload):
+    """
+    Tell every participant's inbox socket (the mobile app's chat list) that a message arrived,
+    even when they don't have that chat open. Sync-only (touches the ORM).
+    """
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    user_ids = ConversationParticipant.objects.filter(conversation_id=conversation_id).values_list("user_id", flat=True)
+    for user_id in user_ids:
+        async_to_sync(layer.group_send)(
+            inbox_group(user_id),
+            {"type": "inbox_event", "conversation_id": conversation_id, "message": payload},
+        )
 
 
 def broadcast_read(conversation_id, reader_id, message_id):
@@ -205,6 +282,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         await self.channel_layer.group_send(
             self.group_name, {"type": "chat_message_event", **payload}
         )
+        await self.fan_out_to_inboxes(payload)
 
     async def handle_typing(self, data):
         await self.channel_layer.group_send(
@@ -250,6 +328,13 @@ class ChatConsumer(AsyncWebsocketConsumer):
         await self.send(text_data=json.dumps(event))
 
     # ---------------- DB ----------------
+
+    @database_sync_to_async
+    def fan_out_to_inboxes(self, payload):
+        try:
+            notify_inboxes(self.conversation_id, payload)
+        except Exception:
+            logger.exception("Could not notify inboxes for conversation %s", self.conversation_id)
 
     @database_sync_to_async
     def user_is_participant(self, user_id, conversation_id):
@@ -476,3 +561,43 @@ class GigsConsumer(AsyncWebsocketConsumer):
         User = get_user_model()
         row = User.objects.filter(pk=user_id).values("home_state").first()
         return (row or {}).get("home_state") or ""
+
+
+# ================================================================
+# INBOX: one socket per signed-in app, for the chat list
+# ================================================================
+#
+# The app opens ONE socket here (ws/inbox/) while it is in the foreground. Every message in any of
+# the user's conversations arrives on it, so the chat list, unread badges and ordering update live
+# without polling or opening a socket per chat. Messages are still SENT over HTTP.
+
+class InboxConsumer(AsyncWebsocketConsumer):
+
+    async def connect(self):
+        self.group = None
+        await self.accept()
+
+        user = self.scope.get("user")
+        if user is None or not user.is_authenticated:
+            await self.close(code=4001)
+            return
+
+        self.group = inbox_group(user.id)
+        await self.channel_layer.group_add(self.group, self.channel_name)
+
+    async def disconnect(self, close_code):
+        if self.group:
+            await self.channel_layer.group_discard(self.group, self.channel_name)
+            self.group = None
+
+    async def receive(self, text_data=None, bytes_data=None):
+        # A tiny "ping" keeps proxies from idling the socket out.
+        if text_data == "ping":
+            await self.send(text_data="pong")
+
+    async def inbox_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "message",
+            "conversation_id": event["conversation_id"],
+            "message": event["message"],
+        }))
