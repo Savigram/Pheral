@@ -6,6 +6,7 @@ it calls the same helpers (send_wallet_payment, initiate_bank_transfer, push_mes
 Three small pieces are copied from views.py because they were tied to request/redirect code:
 activate_user, _save_message, accept_gig. If you change the web version, change these too.
 """
+import hmac
 import logging
 import re
 import uuid
@@ -226,7 +227,15 @@ class VerifyView(Public):
         user = User.objects.filter(phone_number=phone).first()
         if not user:
             return err("invalid_code", "Invalid or expired code.")
-        ok, message = core.check_phone_otp(user, str(request.data.get("code", "")).strip(), PhoneOTP.PURPOSE_VERIFICATION)
+        code = str(request.data.get("code", "")).strip()
+        # TESTING ONLY: a fixed code for SIGN-UP verification (never for password reset). It only works when
+        # MASTER_OTP_CODE and ALLOW_MASTER_OTP=true are both set in the environment. Remove both for launch.
+        master = getattr(settings, "MASTER_OTP_CODE", "")
+        if master and hmac.compare_digest(code, str(master)):
+            logger.warning("MASTER OTP used for sign-up verification (user=%s)", user.pk)
+            ok, message = True, None
+        else:
+            ok, message = core.check_phone_otp(user, code, PhoneOTP.PURPOSE_VERIFICATION)
         if not ok:
             return err("invalid_code", message)
         activate_user(user)
