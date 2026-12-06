@@ -690,6 +690,20 @@ class UserSearchView(Base):
         return Response({"results": [user_brief(u) for u in users]})
 
 
+class UserProfileView(Base):
+    """Another person's profile. Their phone number is only shown once you have saved each other."""
+    def get(self, request, username):
+        u = User.objects.filter(username__iexact=username.lstrip("@"), is_active=True).first()
+        if not u or u.pk in blocked_ids(request.user):
+            return err("not_found", "We couldn't find that person.", 404)
+        saved_by_me = Contact.objects.filter(owner=request.user, contact_user=u).exists()
+        saved_me = Contact.objects.filter(owner=u, contact_user=request.user).exists()
+        mutual = saved_by_me and saved_me
+        return Response({**user_brief(u), "bio": u.bio, "is_contact": saved_by_me, "is_friend": mutual,
+                         "phone_number": u.phone_number if (mutual or u.pk == request.user.pk) else "",
+                         "blocked": Block.objects.filter(blocker=request.user, blocked=u).exists()})
+
+
 class ContactsView(Base):
     def get(self, request):
         rows = Contact.objects.filter(owner=request.user).select_related("contact_user").order_by("contact_user__username")
@@ -1244,6 +1258,7 @@ urlpatterns = [
     path("messages/<int:pk>/", MessageDetailView.as_view()),
 
     path("users/search/", UserSearchView.as_view()),
+    path("users/<str:username>/", UserProfileView.as_view()),
     path("contacts/", ContactsView.as_view()),
     path("contacts/user/<str:username>/", ContactDetailView.as_view()),
     path("blocks/", BlocksView.as_view()),
