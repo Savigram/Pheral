@@ -568,12 +568,12 @@ class MessagesView(Base):
     def get(self, request, pk):
         conv, part = self._conv(request, pk)
         limit = min(qint(request, "limit") or 40, 100)
-        qs = Message.objects.filter(conversation=conv, is_deleted=False).select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency")
+        qs = Message.objects.filter(conversation=conv).select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency")
         if part.cleared_at:
             qs = qs.filter(created_at__gt=part.cleared_at)
         q = request.query_params.get("q", "").strip()
         if q:                                                       # search in this chat
-            qs = qs.filter(content__icontains=q).exclude(message_type="system")
+            qs = qs.filter(content__icontains=q, is_deleted=False).exclude(message_type="system")
         if request.query_params.get("before"):
             qs = qs.filter(pk__lt=(qint(request, "before") or 0))
         if request.query_params.get("after"):                       # catch-up after a dropped socket
@@ -587,6 +587,11 @@ class MessagesView(Base):
         )
         results = []
         for m in page:
+            if m.is_deleted:        # a tombstone, so the other phone can remove it too
+                results.append({"id": m.pk, "message_type": "deleted", "content": "", "client_id": m.client_id or "",
+                                "created_iso": m.created_at.isoformat(), "mine": m.sender_id == request.user.pk,
+                                "sender_first_name": m.sender.first_name if m.sender else "", "read": False})
+                continue
             item = message_json(m, request.user)
             item["read"] = m.pk in read_by_others
             results.append(item)
@@ -652,7 +657,12 @@ class ConversationClearView(Base):
 
 class MessageDetailView(Base):
     def delete(self, request, pk):
-        get_object_or_404(Message, pk=pk, sender=request.user).delete()
+        m = get_object_or_404(Message, pk=pk, sender=request.user)
+        if m.message_type not in ("text", "image", "voice", "video", "file"):
+            return err("invalid", "This message can't be deleted.")
+        m.is_deleted = True
+        m.content = ""
+        m.save(update_fields=["is_deleted", "content"])
         return Response(status=204)
 
 
