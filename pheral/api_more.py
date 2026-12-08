@@ -332,7 +332,7 @@ class ContactsSyncView(Base):
             if contact is None:
                 contact = Contact(owner=request.user, contact_user=user, phone_number=phone, nickname=name)
                 create.append(contact)
-            elif name and not contact.nickname:
+            elif name and contact.nickname != name:
                 contact.nickname = name
                 update.append(contact)
             matched.append({**user_brief(user), "nickname": contact.nickname or name})
@@ -1326,6 +1326,43 @@ class CollectionCloseView(Base):
         return Response({"status": "closed"})
 
 
+class FloatReportView(Base):
+    """Staff only. What Pheral owes users, what Pheral has earned, and what is free to take out."""
+
+    def get(self, request):
+        if not request.user.is_staff:
+            return err("forbidden", "Staff only.", 403)
+        from .models import Currency, Wallet, company_user
+        owner = company_user()
+        pct = Decimal(str(getattr(settings, "FLOAT_RESERVE_PERCENT", "30")))
+        rows = []
+        for c in Currency.objects.filter(is_active=True):
+            wallets = Wallet.objects.filter(currency=c)
+            users_total = wallets.exclude(user=owner).aggregate(t=Sum("balance"))["t"] or Decimal("0.00")
+            company = wallets.filter(user=owner).aggregate(t=Sum("balance"))["t"] or Decimal("0.00") if owner else Decimal("0.00")
+            if users_total == 0 and company == 0:
+                continue
+            reserve = (users_total * pct / Decimal("100")).quantize(Decimal("0.01"))
+            rows.append({"currency": c.code, "owed_to_users": str(users_total), "company_balance": str(company),
+                         "reserve_required": str(reserve), "should_hold_at_provider": str(users_total + company)})
+        provider = None
+        try:
+            if settings.FLW_SECRET_KEY:
+                r = requests.get("https://api.flutterwave.com/v3/balances/NGN",
+                                 headers={"Authorization": f"Bearer {settings.FLW_SECRET_KEY}"}, timeout=15)
+                provider = (r.json().get("data") or {}).get("available_balance")
+        except Exception:
+            provider = None
+        ngn = next((x for x in rows if x["currency"] == "NGN"), None)
+        drift = None
+        if provider is not None and ngn:
+            drift = str((Decimal(str(provider)) - Decimal(ngn["should_hold_at_provider"])).quantize(Decimal("0.01")))
+        return Response({"reserve_percent": str(pct), "company_account": owner.username if owner else None,
+                         "currencies": rows, "flutterwave_ngn_balance": provider,
+                         "ngn_drift": drift,
+                         "note": "drift = provider balance minus (owed to users + company wallet). Negative means a shortfall."})
+
+
 urlpatterns = [
     # groups
     path("groups/", GroupsView.as_view()),
@@ -1372,6 +1409,7 @@ urlpatterns = [
     path("bills/data/", DataBundleView.as_view()),
     path("bills/<str:reference>/sync/", BillSyncView.as_view()),
     # cards / virtual account
+    path("admin/float/", FloatReportView.as_view()),
     path("cards/", CardsView.as_view()),
     path("cards/<int:pk>/freeze/", CardFreezeView.as_view()),
     path("cards/<int:pk>/fund/", CardFundView.as_view()),

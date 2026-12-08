@@ -723,8 +723,13 @@ class ContactsView(Base):
         target = User.objects.filter(username__iexact=str(request.data.get("username", "")).lstrip("@"), is_active=True).first()
         if not target or target.pk == request.user.pk:
             return err("invalid", "That user can't be added.")
-        Contact.objects.get_or_create(owner=request.user, contact_user=target, defaults={"phone_number": target.phone_number or ""})
-        return Response(user_brief(target), status=201)
+        nick = str(request.data.get("nickname", "")).strip()[:100]
+        contact, created = Contact.objects.get_or_create(owner=request.user, contact_user=target,
+                                                         defaults={"phone_number": target.phone_number or "", "nickname": nick})
+        if not created and nick and contact.nickname != nick:
+            contact.nickname = nick
+            contact.save(update_fields=["nickname"])
+        return Response({**user_brief(target), "nickname": contact.nickname}, status=201)
 
 
 class ContactDetailView(Base):
