@@ -322,8 +322,23 @@ FLW_PROXY_URL = os.environ.get("FLW_PROXY_URL", "")
 # your local .env only.
 FLW_SANDBOX_REFERENCE_SUFFIX = os.environ.get("FLW_SANDBOX_REFERENCE_SUFFIX", "")
 
-# Flat NGN fee added to bank transfers / withdrawals.
+# ---- PHERAL FEES (all changeable on Render without a new build) ----
+# Withdrawal to a bank, tiered by amount: "up_to:fee,up_to:fee,...,0:fee" (0 = no upper limit).
+# Default: up to 5,000 = N30, up to 10,000 = N50, up to 50,000 = N100, above = N130.
+# Free withdrawals: set WITHDRAWAL_FEE_TIERS to "0:0". A flat WITHDRAWAL_FEE above 0 overrides the tiers.
 WITHDRAWAL_FEE = os.environ.get("WITHDRAWAL_FEE", "0")
+WITHDRAWAL_FEE_TIERS = os.environ.get("WITHDRAWAL_FEE_TIERS", "5000:30,10000:50,50000:100,0:130")
+
+# Add money by card or bank page: the user pays this ON TOP, the wallet gets the full amount they asked for.
+# Percent of the amount, rounded up to a whole naira, never more than the cap (cap applies to NGN).
+TOPUP_FEE_PERCENT = os.environ.get("TOPUP_FEE_PERCENT", "1.5")
+TOPUP_FEE_CAP = os.environ.get("TOPUP_FEE_CAP", "2000")
+TOPUP_FEE_MIN = os.environ.get("TOPUP_FEE_MIN", "0")
+
+# Money sent to the user's own Pheral account number: the fee is taken out of what arrives.
+DEPOSIT_FEE_PERCENT = os.environ.get("DEPOSIT_FEE_PERCENT", "0.5")
+DEPOSIT_FEE_CAP = os.environ.get("DEPOSIT_FEE_CAP", "100")
+DEPOSIT_FEE_MIN = os.environ.get("DEPOSIT_FEE_MIN", "0")
 
 # Percent of each currency conversion Pheral keeps (views.py reads this).
 FX_MARGIN_PERCENT = os.environ.get("FX_MARGIN_PERCENT", "1.5")
@@ -424,9 +439,9 @@ REST_FRAMEWORK = {
 }
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=60),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=365),
     "ROTATE_REFRESH_TOKENS": True,
-    "BLACKLIST_AFTER_ROTATION": True,
+    "BLACKLIST_AFTER_ROTATION": False,
 }
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON", "")   # service-account JSON as one string
 

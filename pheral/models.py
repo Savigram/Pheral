@@ -7,7 +7,7 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.utils import timezone
 
-import json, logging, threading
+import json, logging, os, threading
 from django.db import connection
 logger = logging.getLogger("pheral")
 
@@ -329,6 +329,10 @@ class Conversation(models.Model):
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="created_conversations")
 
     direct_pair_key = models.CharField(max_length=40, blank=True, null=True, db_index=True)
+
+    # Groups: a link anyone can use to join, and an "announcements only" switch for admins.
+    invite_code = models.CharField(max_length=24, unique=True, null=True, blank=True)
+    only_admins_post = models.BooleanField(default=False)
 
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1304,7 +1308,22 @@ class WaitlistEntry(models.Model):
 _fcm = {"ready": False}
 
 
-def send_mobile_push(user_id, title, body="", link=""):
+def _push_message(messaging, token, title, body, link, extra):
+    """
+    Rich mode (default): a data-only push, so the app draws the notification itself (photo, stacked
+    messages, Reply / Mark as read / Voice note). Set PUSH_RICH=0 on the server to go back to plain
+    system notifications at once.
+    """
+    if os.environ.get("PUSH_RICH", "1") == "0":
+        return messaging.Message(token=token, data={"url": link or ""},
+                                 notification=messaging.Notification(title=(title or "Pheral")[:80], body=(body or "")[:140]))
+    data = {"url": link or "", "title": (title or "Pheral")[:80], "body": (body or "")[:140]}
+    for k, v in (extra or {}).items():
+        data[str(k)] = str(v)
+    return messaging.Message(token=token, data=data, android=messaging.AndroidConfig(priority="high"))
+
+
+def send_mobile_push(user_id, title, body="", link="", extra=None):
     raw = getattr(settings, "FIREBASE_CREDENTIALS_JSON", "")
     tokens = list(PushDevice.objects.filter(user_id=user_id, is_active=True).exclude(platform="web").values_list("token", flat=True))
     if not raw or not tokens:
@@ -1319,8 +1338,7 @@ def send_mobile_push(user_id, title, body="", link=""):
                 _fcm["ready"] = True
             for t in tokens:
                 try:
-                    messaging.send(messaging.Message(token=t, data={"url": link or ""},
-                        notification=messaging.Notification(title=(title or "Pheral")[:80], body=(body or "")[:140])))
+                    messaging.send(_push_message(messaging, t, title, body, link, extra))
                 except (messaging.UnregisteredError, messaging.SenderIdMismatchError):
                     PushDevice.objects.filter(token=t).update(is_active=False)
                 except Exception:
@@ -1330,6 +1348,37 @@ def send_mobile_push(user_id, title, body="", link=""):
 
     threading.Thread(target=run, daemon=True).start()
 
+
+
+def send_mobile_push_many(user_ids, title, body="", link="", extra=None):
+    """One push to many people with one query and one background thread (big groups)."""
+    raw = getattr(settings, "FIREBASE_CREDENTIALS_JSON", "")
+    tokens = list(PushDevice.objects.filter(user_id__in=list(user_ids), is_active=True)
+                  .exclude(platform="web").values_list("token", flat=True))
+    if not raw or not tokens:
+        return
+
+    def run():
+        try:
+            import firebase_admin
+            from firebase_admin import credentials, messaging
+            if not _fcm["ready"]:
+                firebase_admin.initialize_app(credentials.Certificate(json.loads(raw)))
+                _fcm["ready"] = True
+            for i in range(0, len(tokens), 500):
+                chunk = tokens[i:i + 500]
+                msgs = [_push_message(messaging, t, title, body, link, extra) for t in chunk]
+                try:
+                    result = messaging.send_each(msgs)
+                    for t, r in zip(chunk, result.responses):
+                        if not r.success and isinstance(r.exception, (messaging.UnregisteredError, messaging.SenderIdMismatchError)):
+                            PushDevice.objects.filter(token=t).update(is_active=False)
+                except Exception:
+                    logger.exception("fcm batch send failed")
+        finally:
+            connection.close()
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 # ============================================================
@@ -1409,3 +1458,52 @@ class CollectionPayment(models.Model):
 
     def __str__(self):
         return f"{self.user_id} paid {self.amount} into collection {self.collection_id}"
+
+
+# ============================================================
+# COMPANY (FLOAT) WALLET
+# ============================================================
+# Every naira (or other currency) Pheral earns is credited to a wallet owned by the
+# company user, so "Pheral's money" is a real ledgered balance and is no longer just
+# the difference between the Flutterwave balance and what users hold.
+# The company user is created by `manage.py ensure_company_wallet`.
+
+from django.conf import settings as _settings
+from django.db import transaction as _tx
+from django.db.models.signals import post_save as _post_save
+from django.dispatch import receiver as _receiver
+
+_COMPANY_REVENUE_TYPES = {"fx_margin", "withdrawal_fee", "bill_commission", "payment_fee", "card_fee", "job_fee"}
+
+
+def company_user():
+    return User.objects.filter(username=getattr(_settings, "COMPANY_USERNAME", "pheral_company")).first()
+
+
+@_receiver(_post_save, sender=RevenueRecord)
+def _credit_company_wallet(sender, instance, created, **kwargs):
+    if not created or not instance.transaction_id or instance.revenue_type not in _COMPANY_REVENUE_TYPES:
+        return
+    if instance.amount is None or instance.amount <= 0:
+        return
+    try:
+        with _tx.atomic():
+            owner = company_user()
+            if owner is None:
+                return
+            wallet, _ = Wallet.objects.get_or_create(user=owner, currency_id=instance.currency_id, defaults={"balance": Decimal("0.00")})
+            wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
+            note = f"Revenue {instance.reference}"
+            if LedgerEntry.objects.filter(transaction_id=instance.transaction_id, wallet=wallet, description=note).exists():
+                return
+            before = wallet.balance
+            wallet.balance = before + instance.amount
+            wallet.save(update_fields=["balance", "updated_at"])
+            LedgerEntry.objects.create(
+                transaction_id=instance.transaction_id, wallet=wallet,
+                entry_type=LedgerEntry.EntryType.CREDIT, amount=instance.amount,
+                balance_before=before, balance_after=wallet.balance, description=note,
+            )
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("could not credit company wallet for %s", instance.pk)

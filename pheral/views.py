@@ -53,6 +53,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .consumers import broadcast_job_event, broadcast_message, broadcast_read, notify_user, serialize_job
 from .geo import CITY_SUGGESTIONS, STATE_CHOICES, guess_state, normalize_state, state_label
+from .sms import send_otp_sms
 from .models import (
     AgentActivity,
     AgentCommand,
@@ -686,8 +687,14 @@ def issue_phone_otp(user, purpose=PhoneOTP.PURPOSE_VERIFICATION):
         expires_at=timezone.now() + OTP_TTL,
     )
 
-    # TODO: replace with a real SMS provider. Printing is development-only.
-    print(f"\n{'=' * 50}\nPHERAL OTP ({purpose})\nPhone: {user.phone_number}\nOTP:   {code}\n{'=' * 50}\n")
+    sent = send_otp_sms(user.phone_number, code, purpose)
+    if not sent:
+        if settings.DEBUG:
+            # Development only: no SMS provider configured, so show the code in the console.
+            print(f"\n{'=' * 50}\nPHERAL OTP ({purpose})\nPhone: {user.phone_number}\nOTP:   {code}\n{'=' * 50}\n")
+        else:
+            # Never write the code itself to production logs.
+            logger.error("OTP SMS was not delivered (user=%s purpose=%s). Check TERMII_* settings.", user.pk, purpose)
 
     return code
 
@@ -1875,8 +1882,9 @@ def group_contribute(request, conversation_id):
     wallet_obj = get_or_create_wallet(request.user, ledger.currency)
 
     with transaction.atomic():
-        locked_wallet = Wallet.objects.select_for_update().get(pk=wallet_obj.pk)
+        # Lock order: ledger, then wallet (same as group_withdraw), so the two can never deadlock.
         locked_ledger = GroupLedger.objects.select_for_update().get(pk=ledger.pk)
+        locked_wallet = Wallet.objects.select_for_update().get(pk=wallet_obj.pk)
 
         if locked_wallet.balance < amount:
             messages.error(request, "Insufficient wallet balance.")
@@ -2549,6 +2557,13 @@ def _complete_top_up(pheral_transaction):
             description="Wallet top-up via Flutterwave",
         )
 
+        if locked_txn.fee and locked_txn.fee > 0:
+            RevenueRecord.objects.create(
+                user_id=locked_txn.sender_id, revenue_type=RevenueRecord.RevenueType.PAYMENT_FEE,
+                amount=locked_txn.fee, currency_id=locked_txn.currency_id,
+                transaction=locked_txn, description="Top-up fee (before the Flutterwave charge)",
+            )
+
         return locked_txn
 
 
@@ -2588,7 +2603,7 @@ def _verify_flutterwave_transaction(pheral_transaction, transaction_id):
         verified.get("status") == "successful"
         and verified.get("tx_ref") == pheral_transaction.reference
         and verified.get("currency") == pheral_transaction.currency.code
-        and paid_amount >= pheral_transaction.amount
+        and paid_amount >= pheral_transaction.amount + (pheral_transaction.fee or Decimal("0.00"))
     ):
         _complete_top_up(pheral_transaction)
         return True
@@ -2758,9 +2773,82 @@ def flw_proxies():
     return {"http": url, "https": url} if url else None
 
 
-def get_withdrawal_fee():
-    """Flat fee in NGN charged on top of the amount sent (settings.WITHDRAWAL_FEE, default 0)."""
-    return Decimal(str(getattr(settings, "WITHDRAWAL_FEE", "0"))).quantize(Decimal("0.01"))
+def _fee_tiers():
+    """WITHDRAWAL_FEE_TIERS as [(up_to, fee), ...] with the no-limit tier (0) last."""
+    raw = str(getattr(settings, "WITHDRAWAL_FEE_TIERS", "") or "")
+    tiers = []
+    for part in raw.split(","):
+        try:
+            up, fee = part.split(":")
+            tiers.append((Decimal(up.strip() or "0"), Decimal(fee.strip())))
+        except (ValueError, InvalidOperation):
+            continue
+    finite = sorted(t for t in tiers if t[0] > 0)
+    unlimited = [t for t in tiers if t[0] == 0]
+    return finite + unlimited[:1]
+
+
+def get_withdrawal_fee(amount=None):
+    """
+    Fee in NGN charged on top of a bank withdrawal. A flat WITHDRAWAL_FEE above 0 wins; otherwise the
+    WITHDRAWAL_FEE_TIERS tier for `amount`. With no amount it returns the smallest fee (for old screens).
+    """
+    flat = Decimal(str(getattr(settings, "WITHDRAWAL_FEE", "0") or "0"))
+    if flat > 0:
+        return flat.quantize(Decimal("0.01"))
+    tiers = _fee_tiers()
+    if not tiers:
+        return Decimal("0.00")
+    if amount is None:
+        return tiers[0][1].quantize(Decimal("0.01"))
+    amount = Decimal(str(amount))
+    for up_to, fee in tiers:
+        if up_to == 0 or amount <= up_to:
+            return fee.quantize(Decimal("0.01"))
+    return tiers[-1][1].quantize(Decimal("0.01"))
+
+
+def _percent_fee(amount, percent, cap, minimum, currency=None):
+    """percent of amount, rounded UP to a whole unit, at least `minimum`, at most `cap` (cap is for NGN only)."""
+    import math
+    try:
+        pct = Decimal(str(percent or "0"))
+        amount = Decimal(str(amount))
+        if pct <= 0 or amount <= 0:
+            return Decimal("0.00")
+        fee = Decimal(math.ceil(amount * pct / Decimal("100")))
+        fee = max(fee, Decimal(str(minimum or "0")))
+        cap_d = Decimal(str(cap or "0"))
+        if cap_d > 0 and (currency is None or str(getattr(currency, "code", "NGN")).upper() == "NGN"):
+            fee = min(fee, cap_d)
+        return fee.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return Decimal("0.00")
+
+
+def get_topup_fee(amount, currency=None):
+    """What the user pays on top when adding money by card or bank page."""
+    return _percent_fee(amount, getattr(settings, "TOPUP_FEE_PERCENT", "0"), getattr(settings, "TOPUP_FEE_CAP", "0"),
+                        getattr(settings, "TOPUP_FEE_MIN", "0"), currency)
+
+
+def get_deposit_fee(amount, currency=None):
+    """What is taken out of money sent to the user's Pheral account number. Never more than half of it."""
+    fee = _percent_fee(amount, getattr(settings, "DEPOSIT_FEE_PERCENT", "0"), getattr(settings, "DEPOSIT_FEE_CAP", "0"),
+                       getattr(settings, "DEPOSIT_FEE_MIN", "0"), currency)
+    return min(fee, (Decimal(str(amount)) / 2).quantize(Decimal("0.01")))
+
+
+def fee_config():
+    """Everything the app needs to show fees before the user commits. The server stays the judge."""
+    tiers = [{"up_to": (str(u) if u > 0 else None), "fee": str(f)} for u, f in _fee_tiers()]
+    return {
+        "topup": {"percent": str(getattr(settings, "TOPUP_FEE_PERCENT", "0")), "cap": str(getattr(settings, "TOPUP_FEE_CAP", "0")),
+                  "min": str(getattr(settings, "TOPUP_FEE_MIN", "0"))},
+        "deposit": {"percent": str(getattr(settings, "DEPOSIT_FEE_PERCENT", "0")), "cap": str(getattr(settings, "DEPOSIT_FEE_CAP", "0")),
+                    "min": str(getattr(settings, "DEPOSIT_FEE_MIN", "0"))},
+        "withdrawal": {"flat": str(getattr(settings, "WITHDRAWAL_FEE", "0")), "tiers": tiers},
+    }
 
 
 def get_nigerian_banks():
@@ -2988,7 +3076,7 @@ def initiate_bank_transfer(user, bank_account, amount, currency, description):
     Debit + create PENDING txn + submit to Flutterwave.
     Returns (level, message); level is "success", "warning" or "error".
     """
-    fee = get_withdrawal_fee()
+    fee = get_withdrawal_fee(amount)
     total = amount + fee
     wallet_obj = get_or_create_wallet(user, currency)
 
@@ -3365,6 +3453,10 @@ def _credit_virtual_account_deposit(data):
         logger.warning("Virtual account deposit %s rejected: %s %s", flw_id, amount, verified.get("currency"))
         return False
 
+    gross = amount
+    fee = get_deposit_fee(gross, wallet_currency)
+    amount = gross - fee          # what lands in the wallet
+
     with transaction.atomic():
         locked_wallet = Wallet.objects.select_for_update().get(pk=account.wallet_id)
 
@@ -3382,9 +3474,10 @@ def _credit_virtual_account_deposit(data):
         txn = PheralTransaction.objects.create(
             sender=account.user, sender_wallet=locked_wallet,
             transaction_type=PheralTransaction.TransactionType.TOP_UP,
-            amount=amount, currency=wallet_currency,
+            amount=amount, fee=fee, currency=wallet_currency,
             status=PheralTransaction.Status.COMPLETED, completed_at=timezone.now(),
             description="Deposit to virtual account", external_reference=f"flw:{flw_id}",
+            metadata={"gross": str(gross)},
         )
 
         LedgerEntry.objects.create(
@@ -3396,8 +3489,18 @@ def _credit_virtual_account_deposit(data):
 
         Notification.objects.create(
             user=account.user, notification_type=Notification.NotificationType.PAYMENT,
-            title="Deposit received", body=f"{wallet_currency.symbol}{amount:,.2f} was added to your wallet.",
+            title="Deposit received",
+            body=(f"{wallet_currency.symbol}{amount:,.2f} was added to your wallet "
+                  f"({wallet_currency.symbol}{gross:,.2f} sent, {wallet_currency.symbol}{fee:,.2f} fee)."
+                  if fee > 0 else f"{wallet_currency.symbol}{amount:,.2f} was added to your wallet."),
         )
+
+        if fee > 0:
+            RevenueRecord.objects.create(
+                user=account.user, revenue_type=RevenueRecord.RevenueType.PAYMENT_FEE,
+                amount=fee, currency=wallet_currency, transaction=txn,
+                description="Deposit fee (before the Flutterwave charge)",
+            )
 
     return True
 

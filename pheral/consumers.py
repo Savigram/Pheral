@@ -185,6 +185,34 @@ def broadcast_read(conversation_id, reader_id, message_id):
         )
     except Exception:
         logger.exception("broadcast_read failed")
+    notify_inbox_read(conversation_id, reader_id, message_id)
+
+
+# Read ticks and typing only matter in small chats. Past this many people a group stays quiet,
+# so one message in a 200 person group never becomes 200 live events.
+LIVE_SMALL_CHAT_LIMIT = 30
+
+
+def notify_inbox_read(conversation_id, reader_id, message_id):
+    """Tell the other people's app sockets that reader_id has read up to message_id. Sync-only."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        ids = list(
+            ConversationParticipant.objects.filter(conversation_id=conversation_id)
+            .exclude(user_id=reader_id).values_list("user_id", flat=True)[: LIVE_SMALL_CHAT_LIMIT + 1]
+        )
+        if len(ids) > LIVE_SMALL_CHAT_LIMIT:
+            return
+        for user_id in ids:
+            async_to_sync(layer.group_send)(
+                inbox_group(user_id),
+                {"type": "inbox_read_event", "conversation_id": conversation_id,
+                 "reader_id": reader_id, "message_id": message_id},
+            )
+    except Exception:
+        logger.exception("notify_inbox_read failed")
 
 
 # ----------------------------------------------------------------
@@ -347,6 +375,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
         try:
             conversation = Conversation.objects.get(pk=conversation_id, is_active=True)
         except Conversation.DoesNotExist:
+            return None
+        if conversation.only_admins_post and not ConversationParticipant.objects.filter(
+                conversation=conversation, user_id=user_id, is_admin=True).exists():
             return None
 
         reply_to = None
@@ -575,6 +606,8 @@ class InboxConsumer(AsyncWebsocketConsumer):
 
     async def connect(self):
         self.group = None
+        self.user_id = None
+        self._targets = {}      # conversation_id -> (expires_at, [other user ids]) for typing
         await self.accept()
 
         user = self.scope.get("user")
@@ -582,6 +615,7 @@ class InboxConsumer(AsyncWebsocketConsumer):
             await self.close(code=4001)
             return
 
+        self.user_id = user.id
         self.group = inbox_group(user.id)
         await self.channel_layer.group_add(self.group, self.channel_name)
 
@@ -594,10 +628,70 @@ class InboxConsumer(AsyncWebsocketConsumer):
         # A tiny "ping" keeps proxies from idling the socket out.
         if text_data == "ping":
             await self.send(text_data="pong")
+            return
+        if not self.group or not text_data or not text_data.startswith("{"):
+            return
+        try:
+            data = json.loads(text_data)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict) or data.get("type") != "typing":
+            return
+        try:
+            conversation_id = int(data.get("conversation_id"))
+        except (TypeError, ValueError):
+            return
+        try:
+            others = await self.typing_targets(conversation_id)
+            typing = bool(data.get("typing"))
+            for user_id in others:
+                await self.channel_layer.group_send(
+                    inbox_group(user_id),
+                    {"type": "inbox_typing_event", "conversation_id": conversation_id,
+                     "user_id": self.user_id, "typing": typing},
+                )
+        except Exception:
+            logger.exception("Inbox typing failed")
+
+    async def typing_targets(self, conversation_id):
+        """Who should see 'typing...' for this chat. Empty if the sender isn't in it or it is a big group."""
+        now = timezone.now().timestamp()
+        hit = self._targets.get(conversation_id)
+        if hit and hit[0] > now:
+            return hit[1]
+        ids = await self.load_typing_targets(conversation_id)
+        if len(self._targets) > 100:
+            self._targets.clear()
+        self._targets[conversation_id] = (now + 300, ids)
+        return ids
+
+    @database_sync_to_async
+    def load_typing_targets(self, conversation_id):
+        ids = list(ConversationParticipant.objects.filter(conversation_id=conversation_id)
+                   .values_list("user_id", flat=True)[: LIVE_SMALL_CHAT_LIMIT + 1])
+        if self.user_id not in ids or len(ids) > LIVE_SMALL_CHAT_LIMIT:
+            return []
+        return [i for i in ids if i != self.user_id]
 
     async def inbox_event(self, event):
         await self.send(text_data=json.dumps({
             "kind": "message",
             "conversation_id": event["conversation_id"],
             "message": event["message"],
+        }))
+
+    async def inbox_typing_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "typing",
+            "conversation_id": event["conversation_id"],
+            "user_id": event["user_id"],
+            "typing": event["typing"],
+        }))
+
+    async def inbox_read_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "read",
+            "conversation_id": event["conversation_id"],
+            "reader_id": event["reader_id"],
+            "message_id": event["message_id"],
         }))

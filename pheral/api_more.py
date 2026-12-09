@@ -17,8 +17,10 @@ import requests
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
+import secrets
 from django.db.models import Count, F, Max, Q, Sum
-from django.http import Http404
+from django.http import Http404, HttpResponse
+from django.utils.html import escape
 from django.shortcuts import get_object_or_404
 from django.urls import path
 from django.utils import timezone
@@ -89,6 +91,8 @@ def group_json(conversation, participant, members=True):
         "id": conversation.pk, "name": conversation.name, "description": conversation.description,
         "avatar": avatar, "is_admin": participant.is_admin, "ledger": ledger_json(ledger),
         "created_at": conversation.created_at.isoformat(),
+        "only_admins_post": conversation.only_admins_post,
+        "invite_code": conversation.invite_code if participant.is_admin else None,
     }
     rows = list(ConversationParticipant.objects.filter(conversation=conversation)
                 .select_related("user").order_by("-is_admin", "joined_at"))
@@ -160,9 +164,109 @@ class GroupDetailView(Base):
         if "description" in request.data:
             conversation.description = str(request.data["description"]).strip()[:1000]
             changed.append("description")
+        if "only_admins_post" in request.data:
+            raw = request.data["only_admins_post"]
+            conversation.only_admins_post = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
+            changed.append("only_admins_post")
         if changed:
             conversation.save(update_fields=changed + ["updated_at"])
         return Response(group_json(conversation, participant))
+
+
+class GroupInviteView(Base):
+    """Admins make, reset or switch off the group's invite link."""
+
+    @group_guard
+    def post(self, request, pk):
+        conversation, _ = group_ops.get_group(request.user, pk, admin=True)
+        reset = str(request.data.get("reset", "")).lower() in ("true", "1", "yes")
+        if not conversation.invite_code or reset:
+            for _ in range(5):
+                code = secrets.token_urlsafe(9).replace("_", "x").replace("-", "y")[:12]
+                if not Conversation.objects.filter(invite_code=code).exists():
+                    conversation.invite_code = code
+                    conversation.save(update_fields=["invite_code"])
+                    break
+        return Response({"code": conversation.invite_code})
+
+    @group_guard
+    def delete(self, request, pk):
+        conversation, _ = group_ops.get_group(request.user, pk, admin=True)
+        conversation.invite_code = None
+        conversation.save(update_fields=["invite_code"])
+        return Response(status=204)
+
+
+def _group_by_code(code):
+    code = str(code or "").strip()
+    if not code:
+        return None
+    return Conversation.objects.filter(invite_code=code, conversation_type=Conversation.ConversationType.GROUP,
+                                       is_active=True).first()
+
+
+class GroupInvitePreviewView(Base):
+    """What someone sees before they tap Join."""
+
+    def get(self, request, code):
+        conversation = _group_by_code(code)
+        if conversation is None:
+            return err("invalid_link", "This invite link isn't valid any more.", 404)
+        try:
+            avatar = conversation.avatar.url if conversation.avatar else None
+        except Exception:
+            avatar = None
+        members = ConversationParticipant.objects.filter(conversation=conversation)
+        return Response({
+            "name": conversation.name, "description": conversation.description, "avatar": avatar,
+            "member_count": members.count(), "already_member": members.filter(user=request.user).exists(),
+            "conversation_id": conversation.pk if members.filter(user=request.user).exists() else None,
+        })
+
+
+class GroupJoinView(Base):
+    throttle_classes = [UserRateThrottle]
+
+    def post(self, request):
+        conversation = _group_by_code(request.data.get("code"))
+        if conversation is None:
+            return err("invalid_link", "This invite link isn't valid any more.", 404)
+        with transaction.atomic():
+            conversation = Conversation.objects.select_for_update().get(pk=conversation.pk)
+            mine = ConversationParticipant.objects.filter(conversation=conversation, user=request.user).first()
+            if mine is None:
+                if ConversationParticipant.objects.filter(conversation=conversation).count() >= MAX_GROUP_MEMBERS:
+                    return err("too_many", f"This group is full ({MAX_GROUP_MEMBERS} members).")
+                mine = ConversationParticipant.objects.create(conversation=conversation, user=request.user)
+                joined = True
+            else:
+                joined = False
+        if joined:
+            group_ops.system_message(conversation, request.user, f"@{request.user.username} joined using the invite link")
+        return Response(group_json(conversation, mine), status=201 if joined else 200)
+
+
+def join_page(request, code):
+    """A plain web page behind the shared link: opens Pheral if it is installed."""
+    conversation = _group_by_code(code)
+    name = escape(conversation.name) if conversation else ""
+    safe = escape(str(code))
+    if conversation:
+        title, line = f"Join {name} on Pheral", f"You were invited to <b>{name}</b>. Tap the button to open Pheral and join."
+        button = f'<a class="btn" href="intent://join/{safe}#Intent;scheme=pheral;package=com.pheral.app;end">Open in Pheral</a>'
+    else:
+        title, line, button = "Link not valid", "This invite link isn't valid any more. Ask the group admin for a new one.", ""
+    html = (
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{title}</title><style>body{{font-family:Inter,system-ui,sans-serif;background:#fff;color:#141414;margin:0;"
+        "display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center}.c{max-width:340px;padding:24px}"
+        "h1{font-size:22px;font-weight:600;margin:0 0 10px}p{color:#6E6E73;font-size:15px;line-height:1.5}"
+        ".btn{display:inline-block;margin:18px 0 6px;background:#FF6B1A;color:#fff;padding:14px 26px;border-radius:26px;"
+        "text-decoration:none;font-weight:500}.s{font-size:13px}</style></head><body><div class='c'>"
+        f"<h1>{title}</h1><p>{line}</p>{button}<p class='s'>Don't have Pheral yet? Install it from your invite, then open this link again.</p>"
+        "</div></body></html>"
+    )
+    return HttpResponse(html)
 
 
 class GroupMembersView(Base):
@@ -1368,6 +1472,9 @@ urlpatterns = [
     path("groups/", GroupsView.as_view()),
     path("groups/<int:pk>/", GroupDetailView.as_view()),
     path("groups/<int:pk>/members/", GroupMembersView.as_view()),
+    path("groups/<int:pk>/invite/", GroupInviteView.as_view()),
+    path("groups/join/", GroupJoinView.as_view()),
+    path("groups/invite/<str:code>/", GroupInvitePreviewView.as_view()),
     path("groups/<int:pk>/members/<str:username>/", GroupMemberDetailView.as_view()),
     path("groups/<int:pk>/members/<str:username>/admin/", GroupAdminToggleView.as_view()),
     path("groups/<int:pk>/leave/", GroupLeaveView.as_view()),

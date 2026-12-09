@@ -10,6 +10,7 @@ import hmac
 import logging
 import re
 import uuid
+from decimal import Decimal
 from datetime import datetime, timezone as dt_timezone
 from functools import wraps
 
@@ -49,7 +50,7 @@ from .geo import CITY_SUGGESTIONS, STATE_CHOICES, guess_state, normalize_state, 
 from .models import (
     BankAccount, Block, Contact, Conversation, ConversationParticipant, Currency, HireJob, HireRequest, Message,
     MessageRead, Notification, PheralTransaction, PhoneOTP, Post, PostComment, PostLike, PushDevice, User,
-    Wallet, send_mobile_push,
+    Wallet, send_mobile_push, send_mobile_push_many,
 )
 
 logger = logging.getLogger("pheral")
@@ -195,12 +196,6 @@ class RegisterView(Public):
         except DjangoValidationError as exc:
             problems["password"] = " ".join(exc.messages)
 
-        referrer = None
-        ref_code = str(d.get("referral_code", "")).strip().upper()
-        if ref_code:
-            referrer = User.objects.filter(referral_code__iexact=ref_code).first()
-            if referrer is None:
-                problems["referral_code"] = "That referral code isn't valid. Leave it empty if you don't have one."
         if "username" not in problems and User.objects.filter(username__iexact=username).exists():
             problems["username"] = "That username is already taken."
         if phone and User.objects.filter(phone_number=phone).exists():
@@ -212,9 +207,6 @@ class RegisterView(Public):
             username=username, phone_number=phone, password=password,
             first_name=first, last_name=last, is_phone_verified=False,
         )
-        if referrer is not None and referrer.pk != user.pk:
-            user.referred_by = referrer
-            user.save(update_fields=["referred_by"])
         core.issue_phone_otp(user)
         return Response({"phone_number": phone, "next": "verify"}, status=201)
 
@@ -602,6 +594,8 @@ class MessagesView(Base):
         peer = direct_peer(conv, request.user)
         if peer is not None and blocked_between(request.user, peer):
             return blocked_response()
+        if conv.only_admins_post and not part.is_admin:
+            return err("admins_only", "Only admins can send messages in this group.", 403)
         files = request.FILES
         if any(f.size > 25 * 1024 * 1024 for f in files.values()):
             return err("file_too_large", "Files can be 25 MB at most.", 413)
@@ -846,10 +840,94 @@ class SendToUserView(Base):
         return Response({"reference": txn.reference, "conversation_id": conv.pk, "status": txn.status}, status=201)
 
 
+class SendAbroadQuoteView(Base):
+    """Price a payment to a Pheral user whose wallet currency differs from yours. Nothing moves yet."""
+    throttle_classes = [MoneyThrottle]
+
+    def post(self, request):
+        recipient = User.objects.filter(username__iexact=str(request.data.get("username", "")).lstrip("@"), is_active=True).first()
+        amount = core.parse_amount(request.data.get("amount"))
+        if not recipient:
+            return err("invalid", "We couldn't find that username.")
+        if recipient.pk == request.user.pk:
+            return err("self", "You can't send money to yourself.")
+        if blocked_between(request.user, recipient):
+            return blocked_response()
+        source = core.get_default_currency(request.user)
+        target = core.get_default_currency(recipient)
+        if not source or not target:
+            return err("unavailable", "Sending abroad isn't available right now.", 503)
+        info = {"username": recipient.username, "name": recipient.display_name, "avatar": avatar_of(recipient),
+                "from": source.code, "from_symbol": source.symbol, "to": target.code, "to_symbol": target.symbol}
+        if source.pk == target.pk:
+            return err("same_currency", "They use the same currency as you. Use Send money instead.")
+        if amount is None:
+            return Response({**info, "quote": None})
+        if core.get_or_create_wallet(request.user, source).balance < amount:
+            return err("insufficient_balance", "That is more than your available balance.", 402)
+        over = check_daily_limit(request.user, amount, source)
+        if over:
+            return over
+        try:
+            receive, margin = core.build_fx_quote(request.user, source, target, amount)
+        except ValueError as exc:
+            if str(exc) == "too_small":
+                return err("too_small", "That amount is too small to send.")
+            return err("no_rate", "No exchange rate is available for that pair.")
+        token = uuid.uuid4().hex
+        ttl = 300
+        cache.set(f"abroad_quote:{token}", {
+            "user_id": request.user.pk, "recipient_id": recipient.pk, "source_id": source.pk, "target_id": target.pk,
+            "amount": str(amount), "receive": str(receive), "margin": str(margin),
+        }, ttl)
+        return Response({**info, "quote": token, "pay": str(amount), "receive": str(receive),
+                         "rate": str(receive / amount), "fee_percent": str(core.get_fx_margin_rate() * 100),
+                         "expires_in": ttl})
+
+
+class SendAbroadView(Base):
+    throttle_classes = [MoneyThrottle]
+
+    @requires_pin
+    @idempotent
+    def post(self, request):
+        token = str(request.data.get("quote", "")).strip()
+        expired = err("quote_expired", "That rate expired. Get a new rate.")
+        quote = cache.get(f"abroad_quote:{token}") if token else None
+        if quote is None or quote["user_id"] != request.user.pk:
+            return expired
+        cache.delete(f"abroad_quote:{token}")
+        recipient = User.objects.filter(pk=quote["recipient_id"], is_active=True).first()
+        source = Currency.objects.filter(pk=quote["source_id"], is_active=True).first()
+        target = Currency.objects.filter(pk=quote["target_id"], is_active=True).first()
+        if not recipient or not source or not target:
+            return err("invalid", "That payment is no longer available.")
+        if blocked_between(request.user, recipient):
+            return blocked_response()
+        amount, receive, margin = Decimal(quote["amount"]), Decimal(quote["receive"]), Decimal(quote["margin"])
+        try:
+            with transaction.atomic():
+                core.execute_fx_conversion(request.user, source, target, amount, receive, margin)
+                txn, conv = core.send_wallet_payment(request.user, recipient, target, receive,
+                                                     str(request.data.get("description", ""))[:255])
+        except core.InsufficientBalance:
+            return err("insufficient_balance", f"Insufficient {source.code} wallet balance.", 402)
+        return Response({"reference": txn.reference, "conversation_id": conv.pk, "status": txn.status,
+                         "sent": str(amount), "from": source.code, "received": str(receive), "to": target.code,
+                         "name": recipient.display_name}, status=201)
+
+
 class BanksView(Base):
     def get(self, request):
+        cfg = core.fee_config()["withdrawal"]
         return Response({"results": [{"code": b.get("code"), "name": b.get("name")} for b in core.get_nigerian_banks()],
-                         "fee": str(core.get_withdrawal_fee())})
+                         "fee": str(core.get_withdrawal_fee()), "fee_tiers": cfg["tiers"], "fee_flat": cfg["flat"]})
+
+
+class FeesView(Base):
+    """What Pheral charges, so the app can show the fee before the user commits."""
+    def get(self, request):
+        return Response(core.fee_config())
 
 
 class SavedBankAccountsView(Base):
@@ -880,7 +958,7 @@ class SendToBankView(Base):
         amount = core.parse_amount(request.data.get("amount"))
         if amount is None:
             return err("invalid", "Enter a valid amount.")
-        over = check_daily_limit(request.user, amount + core.get_withdrawal_fee(), currency)
+        over = check_daily_limit(request.user, amount + core.get_withdrawal_fee(amount), currency)
         if over:
             return over
 
@@ -917,13 +995,14 @@ class TopUpLinkView(Base):
             return err("unavailable", "Payments are not configured yet.", 503)
 
         wallet = core.get_or_create_wallet(request.user, currency)
+        fee = core.get_topup_fee(amount, currency)
         txn = PheralTransaction.objects.create(
             sender=request.user, sender_wallet=wallet, transaction_type=PheralTransaction.TransactionType.TOP_UP,
-            amount=amount, currency=currency, status=PheralTransaction.Status.PENDING, description="Wallet top-up",
+            amount=amount, fee=fee, currency=currency, status=PheralTransaction.Status.PENDING, description="Wallet top-up",
         )
         try:
             body = requests.post(f"{core.FLW_API}/payments", headers=core._flw_headers(), timeout=20, json={
-                "tx_ref": txn.reference, "amount": float(amount), "currency": currency.code,
+                "tx_ref": txn.reference, "amount": float(amount + fee), "currency": currency.code,
                 "redirect_url": request.build_absolute_uri("/api/v1/payments/done/"),
                 "customer": {"email": request.user.email or f"{request.user.username}@pheral.app",
                              "name": request.user.display_name, "phonenumber": request.user.phone_number},
@@ -933,7 +1012,7 @@ class TopUpLinkView(Base):
             logger.exception("Top-up link failed (%s)", txn.reference)
             core._fail_top_up(txn)
             return err("provider_error", "Couldn't start the payment. Try again.", 502)
-        return Response({"reference": txn.reference, "link": link})
+        return Response({"reference": txn.reference, "link": link, "amount": str(amount), "fee": str(fee), "total": str(amount + fee)})
 
 
 class TopUpVerifyView(Base):
@@ -1223,7 +1302,8 @@ class WebsocketDispatch:
 @receiver(post_save, sender=Notification)
 def push_notification(sender, instance, created, **kwargs):
     if created:
-        transaction.on_commit(lambda: send_mobile_push(instance.user_id, instance.title, instance.body, instance.link))
+        transaction.on_commit(lambda: send_mobile_push(instance.user_id, instance.title, instance.body, instance.link,
+                                                          {"kind": instance.notification_type}))
 
 
 @receiver(post_save, sender=Message)
@@ -1238,9 +1318,13 @@ def push_chat_message(sender, instance, created, **kwargs):
         who = message.sender.first_name or message.sender.username
         preview = {"image": "📷 Photo", "video": "🎥 Video", "voice": "🎤 Voice message", "file": "📄 Document"}.get(
             message.message_type) or (message.content or "New message")[:120]
-        for part in ConversationParticipant.objects.filter(conversation=message.conversation, is_muted=False).exclude(user_id=message.sender_id):
-            send_mobile_push(part.user_id, (message.conversation.name or "Group") if group else who,
-                             f"{who}: {preview}" if group else preview, f"chat:{message.conversation_id}")
+        ids = list(ConversationParticipant.objects.filter(conversation=message.conversation, is_muted=False)
+                   .exclude(user_id=message.sender_id).values_list("user_id", flat=True))
+        if ids:
+            send_mobile_push_many(ids, (message.conversation.name or "Group") if group else who,
+                                  f"{who}: {preview}" if group else preview, f"chat:{message.conversation_id}",
+                                  {"kind": "chat", "conv": message.conversation_id, "group": "1" if group else "0",
+                                   "who": who, "text": preview})
 
     transaction.on_commit(go)
 
@@ -1286,6 +1370,8 @@ urlpatterns = [
     path("transactions/", TransactionsView.as_view()),
     path("transactions/<str:reference>/", TransactionDetailView.as_view()),
     path("send/user/", SendToUserView.as_view()),
+    path("send/abroad/quote/", SendAbroadQuoteView.as_view()),
+    path("send/abroad/", SendAbroadView.as_view()),
     path("send/bank/", SendToBankView.as_view()),
     path("banks/", BanksView.as_view()),
     path("banks/saved/", SavedBankAccountsView.as_view()),
@@ -1304,4 +1390,5 @@ urlpatterns = [
     path("notifications/", NotificationsView.as_view()),
     path("devices/", DevicesView.as_view()),
     path("ws-ticket/", WsTicketView.as_view()),
+    path("fees/", FeesView.as_view()),
 ]
