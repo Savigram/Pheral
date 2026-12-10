@@ -829,6 +829,11 @@ class SendToUserView(Base):
             return err("self", "You can't send money to yourself.")
         if blocked_between(request.user, recipient):
             return blocked_response()
+        their = core.get_default_currency(recipient)
+        if their and their.pk != currency.pk:
+            return err("currency_mismatch",
+                       f"{recipient.display_name} holds {their.code}, so you can't send {currency.code} to them. "
+                       "Use Send abroad to pay them in their own currency.")
         over = check_daily_limit(request.user, amount, currency)
         if over:
             return over

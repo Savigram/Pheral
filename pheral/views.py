@@ -409,6 +409,11 @@ class InsufficientBalance(Exception):
     pass
 
 
+class CurrencyMismatch(InsufficientBalance):
+    """Money may only land in the wallet of the recipient's own country. (Callers that only know
+    InsufficientBalance simply refuse the payment, so nothing is ever credited in a foreign currency.)"""
+
+
 def send_wallet_payment(sender, recipient, currency, amount, description="", transaction_type=None):
     """
     The ONE place a wallet-to-wallet payment happens (pay page, transfer page,
@@ -419,6 +424,10 @@ def send_wallet_payment(sender, recipient, currency, amount, description="", tra
     Raises InsufficientBalance. Returns (transaction, conversation).
     """
     transaction_type = transaction_type or PheralTransaction.TransactionType.TRANSFER
+    # One wallet per person, in their own country's currency: nobody can be paid in another one.
+    home = get_default_currency(recipient)
+    if home and home.pk != currency.pk:
+        raise CurrencyMismatch()
     sender_wallet = get_or_create_wallet(sender, currency)
     recipient_wallet = get_or_create_wallet(recipient, currency)
 
