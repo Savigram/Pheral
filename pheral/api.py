@@ -756,7 +756,13 @@ class BlockDetailView(Base):
 # WALLET / MONEY
 # ============================================================
 
-def txn_json(t, user):
+def _who(u):
+    if not u:
+        return "", ""
+    return (getattr(u, "display_name", "") or u.username), u.username
+
+
+def txn_json(t, user, detail=False):
     meta = t.metadata or {}
     if t.transaction_type == PheralTransaction.TransactionType.FX:
         direction = "swap"
@@ -764,12 +770,35 @@ def txn_json(t, user):
         direction = "in"
     else:
         direction = "in" if (t.recipient_id == user.pk and t.sender_id != user.pk) else "out"
-    return {
+    data = {
         "reference": t.reference, "type": t.transaction_type, "status": t.status, "direction": direction,
         "amount": str(t.amount), "fee": str(t.fee), "currency": t.currency.code, "symbol": t.currency.symbol,
         "description": t.description, "bank_name": meta.get("bank_name"), "account_last4": meta.get("account_last4"),
         "created_at": t.created_at.isoformat(),
     }
+    if not detail:
+        return data
+    s_name, s_user = _who(t.sender)
+    r_name, r_user = _who(t.recipient)
+    paid = t.amount + (t.fee if direction == "out" else 0)
+    balance_after = None
+    wallet_ids = [w for w in (t.sender_wallet_id if direction != "in" else t.recipient_wallet_id,) if w]
+    entry = t.ledger_entries.filter(wallet_id__in=wallet_ids).order_by("pk").last() if wallet_ids else None
+    if entry:
+        balance_after = str(entry.balance_after)
+    data.update({
+        "total": str(paid),
+        "sender_name": s_name, "sender_username": s_user,
+        "recipient_name": r_name, "recipient_username": r_user,
+        "account_name": meta.get("account_name"),
+        "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+        "balance_after": balance_after,
+        "session_id": t.external_reference or "",
+        "target_currency": meta.get("target_currency"),
+        "converted_amount": meta.get("converted_amount"),
+        "type_label": t.get_transaction_type_display(),
+    })
+    return data
 
 
 class WalletsView(Base):
@@ -811,7 +840,7 @@ class TransactionDetailView(Base):
     def get(self, request, reference):
         t = get_object_or_404(PheralTransaction.objects.select_related("currency"),
                               Q(sender=request.user) | Q(recipient=request.user), reference=reference)
-        return Response(txn_json(t, request.user))
+        return Response(txn_json(t, request.user, detail=True))
 
 
 class SendToUserView(Base):

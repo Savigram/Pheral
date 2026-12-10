@@ -3208,6 +3208,7 @@ def initiate_bank_transfer(user, bank_account, amount, currency, description):
                 "bank_name": bank_account.bank_name,
                 "bank_code": bank_account.bank_code,
                 "account_last4": bank_account.account_number[-4:],
+                "account_name": bank_account.account_name,
             },
         )
 
