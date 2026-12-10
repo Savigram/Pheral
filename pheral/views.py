@@ -500,6 +500,96 @@ def get_fx_margin_rate():
     return percent / Decimal("100")
 
 
+# ============================================================
+# LIVE EXCHANGE RATES
+# ============================================================
+
+def _rate_rows(source, target):
+    """The ExchangeRate rows a conversion between two currencies would use."""
+    def row(a, b):
+        return (ExchangeRate.objects.filter(source_currency=a, target_currency=b, is_active=True).first()
+                or ExchangeRate.objects.filter(source_currency=b, target_currency=a, is_active=True).first())
+
+    direct = row(source, target)
+    if direct:
+        return [direct]
+    ngn = Currency.objects.filter(code="NGN").first()
+    if ngn:
+        legs = [row(source, ngn), row(ngn, target)]
+        return [r for r in legs if r]
+    return []
+
+
+def rates_are_stale(source, target):
+    """True when a rate the conversion needs hasn't been updated within FX_MAX_AGE_HOURS."""
+    hours = float(getattr(settings, "FX_MAX_AGE_HOURS", 48) or 0)
+    if hours <= 0:
+        return False
+    limit = timezone.now() - timedelta(hours=hours)
+    return any(r.updated_at < limit for r in _rate_rows(source, target))
+
+
+def fetch_live_rates(base="NGN"):
+    """{code: Decimal} of what 1 `base` is worth, from the free rates API. Raises on any failure."""
+    url = str(getattr(settings, "FX_API_URL", "")).replace("{base}", base)
+    resp = requests.get(url, timeout=6)
+    resp.raise_for_status()
+    data = json.loads(resp.text, parse_float=Decimal)
+    if str(data.get("result", "success")).lower() != "success":
+        raise ValueError("rates API said: " + str(data.get("error-type", "error")))
+    rates = data.get("rates") or {}
+    if not rates:
+        raise ValueError("rates API returned no rates")
+    return {str(k).upper(): Decimal(str(v)) for k, v in rates.items()}
+
+
+def update_rates():
+    """
+    Pull live rates and store NGN -> X for every active currency. Pairs listed in
+    FX_MANUAL_PAIRS (e.g. "NGN:GHS") are left alone so an admin can set them by hand.
+    Returns the number of rates saved. Raises if the API can't be reached.
+    """
+    live = fetch_live_rates("NGN")
+    ngn = Currency.objects.filter(code="NGN", is_active=True).first()
+    if not ngn:
+        return 0
+    manual = {x.strip().upper() for x in str(getattr(settings, "FX_MANUAL_PAIRS", "")).split(",") if x.strip()}
+    saved = 0
+    for cur in Currency.objects.filter(is_active=True).exclude(pk=ngn.pk):
+        if f"NGN:{cur.code.upper()}" in manual:
+            continue
+        rate = live.get(cur.code.upper())
+        if rate is None or rate <= 0:
+            continue
+        ExchangeRate.objects.update_or_create(
+            source_currency=ngn, target_currency=cur,
+            defaults={"rate": rate.quantize(Decimal("0.00000001")), "is_active": True},
+        )
+        saved += 1
+    return saved
+
+
+def refresh_rates(force=False):
+    """
+    Refresh rates at most every FX_REFRESH_MINUTES (and retry a failure after 2 minutes),
+    so it costs nothing when the cache is warm. Never raises: a failed refresh just
+    leaves the last stored rates, and rates_are_stale() stops quotes if they get too old.
+    """
+    if not getattr(settings, "FX_AUTO", True):
+        return False
+    if not force and cache.get("fx_rates_fresh"):
+        return False
+    minutes = max(int(getattr(settings, "FX_REFRESH_MINUTES", 60) or 60), 1)
+    try:
+        update_rates()
+        cache.set("fx_rates_fresh", 1, minutes * 60)
+        return True
+    except Exception:
+        logging.getLogger(__name__).warning("Live rate refresh failed", exc_info=True)
+        cache.set("fx_rates_fresh", 1, 120)
+        return False
+
+
 def build_fx_quote(user, source_currency, target_currency, amount):
     """
     Price a conversion between two of the user's own wallets. `amount` leaves the
@@ -508,9 +598,12 @@ def build_fx_quote(user, source_currency, target_currency, amount):
     Raises ValueError("no_rate") or ValueError("too_small").
     Returns (receive_amount, margin_amount).
     """
+    refresh_rates()
     mid_converted = convert_amount(amount, source_currency, target_currency)
     if mid_converted is None:
         raise ValueError("no_rate")
+    if rates_are_stale(source_currency, target_currency):
+        raise ValueError("stale_rate")
 
     quantize_to = Decimal("1").scaleb(-target_currency.decimal_places)
     margin_amount = (mid_converted * get_fx_margin_rate()).quantize(quantize_to)

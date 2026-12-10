@@ -344,6 +344,13 @@ DEPOSIT_FEE_MIN = os.environ.get("DEPOSIT_FEE_MIN", "0")
 FX_MARGIN_PERCENT = os.environ.get("FX_MARGIN_PERCENT", "1.5")
 FX_QUOTE_TTL_SECONDS = int(os.environ.get("FX_QUOTE_TTL_SECONDS", "45"))
 
+# Live exchange rates (free API, no key). NGN -> every active currency is refreshed on demand.
+FX_AUTO = env_bool("FX_AUTO", True)                       # FX_AUTO=0 turns it off (rates stay manual)
+FX_API_URL = os.environ.get("FX_API_URL", "https://open.er-api.com/v6/latest/{base}")
+FX_REFRESH_MINUTES = int(os.environ.get("FX_REFRESH_MINUTES", "60"))
+FX_MAX_AGE_HOURS = int(os.environ.get("FX_MAX_AGE_HOURS", "48"))   # older rates pause Send abroad; 0 = never
+FX_MANUAL_PAIRS = os.environ.get("FX_MANUAL_PAIRS", "")   # e.g. "NGN:GHS" to keep that rate hand-set
+
 
 # ============================================================
 # SESSIONS / COOKIES

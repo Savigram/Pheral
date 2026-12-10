@@ -873,6 +873,8 @@ class SendAbroadQuoteView(Base):
         except ValueError as exc:
             if str(exc) == "too_small":
                 return err("too_small", "That amount is too small to send.")
+            if str(exc) == "stale_rate":
+                return err("no_rate", "Rates are being updated. Try again in a few minutes.", 503)
             return err("no_rate", "No exchange rate is available for that pair.")
         token = uuid.uuid4().hex
         ttl = 300
