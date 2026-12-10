@@ -490,6 +490,7 @@ class FxQuoteView(Base):
     throttle_classes = [MoneyThrottle]
 
     def post(self, request):
+        return err("unavailable", "Each wallet holds your own currency. To pay someone in another currency, use Send abroad.")
         from_code = str(request.data.get("from", "")).strip().upper()
         to_code = str(request.data.get("to", "")).strip().upper()
         amount = core.parse_amount(request.data.get("amount"))
@@ -527,6 +528,7 @@ class FxConvertView(Base):
 
     @requires_pin
     def post(self, request):
+        return err("unavailable", "Each wallet holds your own currency. To pay someone in another currency, use Send abroad.")
         token = str(request.data.get("quote", "")).strip()
         if not token:
             return err("invalid", "Missing quote.")

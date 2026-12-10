@@ -774,14 +774,14 @@ def txn_json(t, user):
 
 class WalletsView(Base):
     def get(self, request):
-        wanted = [c.strip().upper() for c in str(getattr(settings, "WALLET_CURRENCIES", "")).split(",") if c.strip()]
-        currencies = list(Currency.objects.filter(is_active=True, code__in=wanted)) if wanted else []
-        if not currencies:
-            default = core.get_default_currency(request.user)
-            currencies = [default] if default else []
-        for currency in currencies:
-            core.get_or_create_wallet(request.user, currency)
-        rows = Wallet.objects.filter(user=request.user, is_active=True).select_related("currency").order_by("currency__code")
+        # One wallet per person: the currency of their own country. Send abroad converts on the way
+        # out, so nobody needs (or sees) another country's currency. An old foreign wallet that still
+        # holds money stays visible so that balance is never hidden.
+        home = core.get_default_currency(request.user)
+        if home:
+            core.get_or_create_wallet(request.user, home)
+        rows = (Wallet.objects.filter(user=request.user, is_active=True).select_related("currency")
+                .filter(Q(currency=home) | ~Q(balance=0)).order_by("currency__code"))
         return Response({"results": [{"currency": w.currency.code, "symbol": w.currency.symbol, "name": w.currency.name,
                                       "balance": str(w.balance)} for w in rows]})
 
