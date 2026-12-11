@@ -343,7 +343,19 @@ def parse_amount(value):
     return amount
 
 
-def get_or_create_wallet(user, currency):
+def get_or_create_wallet(user, currency, allow_foreign=False):
+    """
+    One wallet per person, in the currency of their own country. A wallet that already exists is
+    returned as is; a NEW one in another country's currency is refused (CurrencyMismatch), except
+    the short-lived one Send abroad passes through (allow_foreign=True, hidden while empty).
+    """
+    existing = Wallet.objects.filter(user=user, currency=currency).first()
+    if existing:
+        return existing
+    if not allow_foreign:
+        home = get_default_currency(user)
+        if home and home.pk != currency.pk:
+            raise CurrencyMismatch()
     wallet_obj, _ = Wallet.objects.get_or_create(
         user=user, currency=currency, defaults={"balance": Decimal("0.00")}
     )
@@ -365,7 +377,7 @@ def wallet_snapshot(user, currencies):
             "code": c.code,
             "name": c.name,
             "symbol": c.symbol,
-            "balance": float(get_or_create_wallet(user, c).balance),
+            "balance": float(getattr(Wallet.objects.filter(user=user, currency=c).first(), "balance", 0) or 0),
         }
         for c in currencies
     ]
@@ -631,8 +643,8 @@ def execute_fx_conversion(user, source_currency, target_currency, amount, receiv
     recalculated. Records the margin as revenue.
     Raises InsufficientBalance. Returns the PheralTransaction.
     """
-    source_wallet = get_or_create_wallet(user, source_currency)
-    target_wallet = get_or_create_wallet(user, target_currency)
+    source_wallet = get_or_create_wallet(user, source_currency, allow_foreign=True)
+    target_wallet = get_or_create_wallet(user, target_currency, allow_foreign=True)
 
     with transaction.atomic():
         locked = {
@@ -3791,7 +3803,7 @@ def fetch_data_plans(network):
     Returns [{name, amount, item_code}] or [] on failure.
     Verify the response shape against the current Flutterwave docs before going live.
     """
-    if not settings.FLW_SECRET_KEY or not network.flutterwave_data_biller:
+    if not settings.FLW_SECRET_KEY or not (network.flutterwave_data_biller or network.flutterwave_data_biller_code):
         return []
 
     cache_key = f"flw_data_plans:{network.pk}"
@@ -3802,8 +3814,8 @@ def fetch_data_plans(network):
     try:
         response = requests.get(
             f"{FLW_API}/bill-categories",
-            params={"country": "NG", "biller_name": network.flutterwave_data_biller},
-            headers=_flw_headers(), timeout=20,
+            params={"country": "NG", "data_bundle": 1},
+            headers=_flw_headers(), proxies=flw_proxies(), timeout=25,
         )
         data = response.json()
     except (requests.RequestException, ValueError):
@@ -3812,13 +3824,21 @@ def fetch_data_plans(network):
     if data.get("status") != "success":
         return []
 
+    want_code = (network.flutterwave_data_biller_code or "").strip().upper()
+    want_name = (network.flutterwave_data_biller or "").strip().lower()
+
+    def belongs(item):
+        if want_code and str(item.get("biller_code", "")).upper() == want_code:
+            return True
+        return bool(want_name) and want_name in str(item.get("biller_name", "")).lower()
+
     plans = [
         {
             "name": item.get("name") or item.get("biller_name", "Data plan"),
             "amount": item.get("amount"),
             "item_code": item.get("item_code") or item.get("biller_code"),
         }
-        for item in data.get("data", [])
+        for item in data.get("data", []) if belongs(item)
     ]
     plans = [p for p in plans if p["amount"] and p["item_code"]]
 

@@ -1177,6 +1177,10 @@ class RequestsView(Base):
             return err("invalid", "Check the amount, currency and username.")
         if payer.pk == request.user.pk:
             return err("self", "You can't request money from yourself.")
+        mine, theirs = core.get_default_currency(request.user), core.get_default_currency(payer)
+        if (mine and mine.pk != currency.pk) or (theirs and theirs.pk != currency.pk):
+            return err("currency_mismatch", f"You can only request {mine.code if mine else 'your currency'} from people who also hold it. "
+                                            f"{payer.display_name} holds {theirs.code if theirs else 'another currency'}.")
         if blocked_between(request.user, payer):
             return blocked_response()
         if PaymentRequest.objects.filter(requester=request.user, status=PaymentRequest.Status.PENDING).count() >= MAX_PENDING_REQUESTS:
@@ -1229,6 +1233,8 @@ class RequestPayView(Base):
                                                       pr.note or "Payment request")
                 locked.status, locked.transaction, locked.responded_at = PaymentRequest.Status.PAID, txn, timezone.now()
                 locked.save(update_fields=["status", "transaction", "responded_at"])
+        except core.CurrencyMismatch:
+            return err("currency_mismatch", f"This request is in {pr.currency.code}, which isn't your wallet's currency.")
         except core.InsufficientBalance:
             return err("insufficient_balance", "Insufficient wallet balance.", 402)
         return Response({"reference": txn.reference, "status": "paid"}, status=201)

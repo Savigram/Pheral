@@ -49,7 +49,7 @@ from .pin_core import requires_pin
 from .geo import CITY_SUGGESTIONS, STATE_CHOICES, guess_state, normalize_state, state_label
 from .models import (
     BankAccount, Block, Contact, Conversation, ConversationParticipant, Currency, HireJob, HireRequest, Message,
-    MessageRead, Notification, PheralTransaction, PhoneOTP, Post, PostComment, PostLike, PushDevice, User,
+    MessageRead, NetworkProvider, Notification, PheralTransaction, PhoneOTP, Post, PostComment, PostLike, PushDevice, User,
     Wallet, send_mobile_push, send_mobile_push_many,
 )
 
@@ -797,6 +797,7 @@ def txn_json(t, user, detail=False):
         "target_currency": meta.get("target_currency"),
         "converted_amount": meta.get("converted_amount"),
         "type_label": t.get_transaction_type_display(),
+        "abroad": meta.get("abroad"),
     })
     return data
 
@@ -916,9 +917,12 @@ class SendAbroadQuoteView(Base):
             "user_id": request.user.pk, "recipient_id": recipient.pk, "source_id": source.pk, "target_id": target.pk,
             "amount": str(amount), "receive": str(receive), "margin": str(margin),
         }, ttl)
+        pct = core.get_fx_margin_rate() * 100
+        fee_source = (amount * pct / 100).quantize(Decimal("1").scaleb(-source.decimal_places))
         return Response({**info, "quote": token, "pay": str(amount), "receive": str(receive),
-                         "rate": str(receive / amount), "fee_percent": str(core.get_fx_margin_rate() * 100),
-                         "expires_in": ttl})
+                         "rate": str(receive / amount), "mid_rate": str((receive + margin) / amount),
+                         "fee": str(margin), "fee_source": str(fee_source),
+                         "fee_percent": str(pct), "expires_in": ttl})
 
 
 class SendAbroadView(Base):
@@ -946,11 +950,171 @@ class SendAbroadView(Base):
                 core.execute_fx_conversion(request.user, source, target, amount, receive, margin)
                 txn, conv = core.send_wallet_payment(request.user, recipient, target, receive,
                                                      str(request.data.get("description", ""))[:255])
+                pct = core.get_fx_margin_rate() * 100
+                txn.metadata = {**(txn.metadata or {}), "abroad": {
+                    "source_currency": source.code, "source_symbol": source.symbol, "source_amount": str(amount),
+                    "target_currency": target.code, "rate": str((receive + margin) / amount),
+                    "fee_percent": str(pct), "fee_target": str(margin),
+                    "fee_source": str((amount * pct / 100).quantize(Decimal("1").scaleb(-source.decimal_places))),
+                }}
+                txn.save(update_fields=["metadata"])
         except core.InsufficientBalance:
             return err("insufficient_balance", f"Insufficient {source.code} wallet balance.", 402)
         return Response({"reference": txn.reference, "conversation_id": conv.pk, "status": txn.status,
                          "sent": str(amount), "from": source.code, "received": str(receive), "to": target.code,
                          "name": recipient.display_name}, status=201)
+
+
+# ---------------------------------------------------------------- Airtime and data
+
+def _bills_ready(request):
+    """Bills are Naira and Nigerian numbers only. Returns (currency, error_response)."""
+    cur = core._bill_currency()
+    home = core.get_default_currency(request.user)
+    if not cur or not home or home.pk != cur.pk:
+        return None, err("unavailable", "Airtime and data are only available to Nigerian wallets for now.")
+    if not settings.FLW_SECRET_KEY:
+        return None, err("unavailable", "Airtime and data are not available right now.", 503)
+    return cur, None
+
+
+def _bill_network(request):
+    try:
+        pk = int(request.data.get("network"))
+    except (TypeError, ValueError):
+        return None
+    return NetworkProvider.objects.filter(pk=pk, is_active=True).first()
+
+
+def _bill_response(txn, outcome, flw_reference, done_text):
+    if outcome == core.BILL_OK:
+        core._complete_bill(txn, flw_reference)
+        return Response({"reference": txn.reference, "status": "completed", "message": done_text}, status=201)
+    if outcome == core.BILL_FAILED:
+        core._refund_failed_bill(txn)
+        return err("bill_failed", "That purchase didn't go through. Your wallet has been refunded.")
+    return Response({"reference": txn.reference, "status": "pending",
+                     "message": "We're confirming this with the network. Your balance is held until it settles."}, status=202)
+
+
+class BillNetworksView(Base):
+    def get(self, request):
+        rows = NetworkProvider.objects.filter(is_active=True).order_by("name")
+        return Response({"results": [{
+            "id": n.pk, "name": n.name, "code": n.code,
+            "airtime": bool(n.flutterwave_airtime_biller_code and getattr(n, "flutterwave_airtime_item_code", "")),
+            "data": bool(n.flutterwave_data_biller_code),
+        } for n in rows]})
+
+
+class DataPlansView(Base):
+    def get(self, request):
+        network = NetworkProvider.objects.filter(pk=qint(request, "network"), is_active=True).first()
+        if not network:
+            return err("not_found", "Network not found.", 404)
+        plans = core.fetch_data_plans(network)
+        return Response({"results": [{"name": p["name"], "amount": str(p["amount"]), "item_code": p["item_code"]} for p in plans]})
+
+
+class BuyAirtimeView(Base):
+    throttle_classes = [MoneyThrottle]
+
+    @requires_pin
+    @idempotent
+    def post(self, request):
+        currency, bad = _bills_ready(request)
+        if bad:
+            return bad
+        network = _bill_network(request)
+        if not network:
+            return err("invalid", "Choose a network.")
+        item_code = getattr(network, "flutterwave_airtime_item_code", "")
+        if not (network.flutterwave_airtime_biller_code and item_code):
+            return err("unavailable", "Airtime isn't set up for this network yet.")
+        phone = core._ng_bill_phone(request.data.get("phone_number", ""))
+        if not phone:
+            return err("invalid", "Enter a valid Nigerian phone number.")
+        amount = core.parse_amount(request.data.get("amount"))
+        if amount is None or amount < Decimal("50") or amount > Decimal("50000"):
+            return err("invalid", "Airtime must be between 50 and 50,000.")
+        over = check_daily_limit(request.user, amount, currency)
+        if over:
+            return over
+        txn, error = core._debit_wallet_for_bill(
+            request.user, amount, currency, PheralTransaction.TransactionType.AIRTIME,
+            description=f"{network.name} airtime - {phone}",
+            metadata={"network": network.code, "phone_number": phone},
+        )
+        if error:
+            return err("insufficient_balance", error, 402)
+        outcome, flw_reference = core._call_flutterwave_bill(
+            biller_code=network.flutterwave_airtime_biller_code, item_code=item_code,
+            customer_phone=phone, amount=amount, reference=txn.reference)
+        return _bill_response(txn, outcome, flw_reference, f"{currency.symbol}{amount:,.2f} airtime sent to {phone}.")
+
+
+class BuyDataView(Base):
+    throttle_classes = [MoneyThrottle]
+
+    @requires_pin
+    @idempotent
+    def post(self, request):
+        currency, bad = _bills_ready(request)
+        if bad:
+            return bad
+        network = _bill_network(request)
+        if not network or not network.flutterwave_data_biller_code:
+            return err("unavailable", "Data bundles aren't set up for this network yet.")
+        phone = core._ng_bill_phone(request.data.get("phone_number", ""))
+        if not phone:
+            return err("invalid", "Enter a valid Nigerian phone number.")
+        # The price comes from Flutterwave, never from the phone: the app only says WHICH plan.
+        item_code = str(request.data.get("item_code", "")).strip()
+        plan = next((p for p in core.fetch_data_plans(network) if p["item_code"] == item_code), None)
+        if not plan:
+            return err("invalid", "That data plan is no longer available. Pick another.")
+        amount = core.parse_amount(plan["amount"])
+        if amount is None:
+            return err("unavailable", "That data plan is unavailable right now.")
+        over = check_daily_limit(request.user, amount, currency)
+        if over:
+            return over
+        txn, error = core._debit_wallet_for_bill(
+            request.user, amount, currency, PheralTransaction.TransactionType.DATA,
+            description=f"{network.name} {plan['name']} - {phone}",
+            metadata={"network": network.code, "phone_number": phone, "plan": plan["name"]},
+        )
+        if error:
+            return err("insufficient_balance", error, 402)
+        outcome, flw_reference = core._call_flutterwave_bill(
+            biller_code=network.flutterwave_data_biller_code, item_code=item_code,
+            customer_phone=phone, amount=amount, reference=txn.reference)
+        return _bill_response(txn, outcome, flw_reference, f"{plan['name']} sent to {phone}.")
+
+
+class BillSyncView(Base):
+    """Settles a purchase left pending after a timeout. We ask Flutterwave about OUR reference and never refund on "not found"."""
+
+    def post(self, request, reference):
+        txn = PheralTransaction.objects.filter(
+            sender=request.user, reference=reference,
+            transaction_type__in=[PheralTransaction.TransactionType.AIRTIME, PheralTransaction.TransactionType.DATA]).first()
+        if not txn:
+            return err("not_found", "Purchase not found.", 404)
+        if txn.status == PheralTransaction.Status.PENDING:
+            try:
+                data = requests.get(f"{core.FLW_API}/bills/{txn.reference}", headers=core._flw_headers(),
+                                    proxies=core.flw_proxies(), timeout=15).json()
+            except (requests.RequestException, ValueError):
+                return err("unavailable", "Couldn't reach the network. Try again shortly.", 502)
+            body = data.get("data") if isinstance(data.get("data"), dict) else {}
+            flw_status = str(body.get("status") or "").lower()
+            if data.get("status") == "success" and flw_status in ("successful", "success", "completed"):
+                core._complete_bill(txn, body.get("flw_ref") or body.get("reference") or txn.reference)
+            elif data.get("status") == "success" and flw_status in ("failed", "reversed"):
+                core._refund_failed_bill(txn)
+            txn.refresh_from_db()
+        return Response({"reference": txn.reference, "status": core._status_label(txn.status)})
 
 
 class BanksView(Base):
@@ -1030,6 +1194,9 @@ class TopUpLinkView(Base):
         if not settings.FLW_SECRET_KEY:
             return err("unavailable", "Payments are not configured yet.", 503)
 
+        home = core.get_default_currency(request.user)
+        if home and home.pk != currency.pk:
+            return err("currency_mismatch", f"Your wallet holds {home.code}. You can only add {home.code}.")
         wallet = core.get_or_create_wallet(request.user, currency)
         fee = core.get_topup_fee(amount, currency)
         txn = PheralTransaction.objects.create(
@@ -1408,6 +1575,11 @@ urlpatterns = [
     path("send/user/", SendToUserView.as_view()),
     path("send/abroad/quote/", SendAbroadQuoteView.as_view()),
     path("send/abroad/", SendAbroadView.as_view()),
+    path("bills/networks/", BillNetworksView.as_view()),
+    path("bills/data-plans/", DataPlansView.as_view()),
+    path("bills/airtime/", BuyAirtimeView.as_view()),
+    path("bills/data/", BuyDataView.as_view()),
+    path("bills/<str:reference>/sync/", BillSyncView.as_view()),
     path("send/bank/", SendToBankView.as_view()),
     path("banks/", BanksView.as_view()),
     path("banks/saved/", SavedBankAccountsView.as_view()),
