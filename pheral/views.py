@@ -2977,6 +2977,8 @@ def get_nigerian_banks():
         body = response.json()
         if body.get("status") == "success":
             banks = body.get("data") or []
+        else:
+            logger.warning("Flutterwave bank list refused: HTTP %s %s", response.status_code, str(body.get("message"))[:200])
     except (requests.RequestException, ValueError):
         logger.warning("Could not fetch Flutterwave bank list", exc_info=True)
 
