@@ -1236,7 +1236,7 @@ class RequestPayView(Base):
         except core.CurrencyMismatch:
             return err("currency_mismatch", f"This request is in {pr.currency.code}, which isn't your wallet's currency.")
         except core.InsufficientBalance:
-            return err("insufficient_balance", "Insufficient wallet balance.", 402)
+            return err("insufficient_balance", "Insufficient Pocket balance.", 402)
         return Response({"reference": txn.reference, "status": "paid"}, status=201)
 
 

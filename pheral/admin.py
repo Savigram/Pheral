@@ -1,4 +1,3 @@
-
 from django.contrib import admin
 
 from .models import (
@@ -292,8 +291,21 @@ class BankAccountAdmin(admin.ModelAdmin):
 # PHERAL TRANSACTION
 # ============================================================
 
+@admin.action(description="Release held deposits (credit the Pocket)")
+def release_held_deposits(modeladmin, request, queryset):
+    from . import views as core
+    done = 0
+    for txn in queryset.filter(transaction_type=PheralTransaction.TransactionType.TOP_UP,
+                               status=PheralTransaction.Status.PENDING):
+        if (txn.metadata or {}).get("held"):
+            core._complete_top_up(txn)
+            done += 1
+    modeladmin.message_user(request, f"Released {done} held deposit(s).")
+
+
 @admin.register(PheralTransaction)
 class PheralTransactionAdmin(admin.ModelAdmin):
+    actions = [release_held_deposits]
     list_display = (
         "reference",
         "transaction_type",
@@ -1406,4 +1418,3 @@ class WaitlistEntryAdmin(admin.ModelAdmin):
         for e in queryset:
             writer.writerow([_csv_safe(e.contact), e.kind, _csv_safe(e.source), e.invited, e.created_at.isoformat()])
         return response
- 

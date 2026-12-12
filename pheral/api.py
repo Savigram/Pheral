@@ -44,7 +44,8 @@ from rest_framework_simplejwt.views import TokenRefreshView
 
 from . import views as core
 from .consumers import broadcast_job_event, broadcast_read, notify_user, serialize_job, serialize_message
-from .guards import blocked_between, blocked_ids, blocked_response, check_daily_limit
+from .guards import (blocked_between, blocked_ids, blocked_response, check_daily_limit, check_monthly_bank_limit,
+                     check_pocket_room, pocket_summary)
 from .pin_core import requires_pin
 from .geo import CITY_SUGGESTIONS, STATE_CHOICES, guess_state, normalize_state, state_label
 from .models import (
@@ -867,11 +868,14 @@ class SendToUserView(Base):
         over = check_daily_limit(request.user, amount, currency)
         if over:
             return over
+        full = check_pocket_room(recipient, amount, currency, who=recipient.display_name)
+        if full:
+            return full
         try:
             txn, conv = core.send_wallet_payment(request.user, recipient, currency, amount,
                                                  str(request.data.get("description", ""))[:255])
         except core.InsufficientBalance:
-            return err("insufficient_balance", "Insufficient wallet balance.", 402)
+            return err("insufficient_balance", "Insufficient Pocket balance.", 402)
         return Response({"reference": txn.reference, "conversation_id": conv.pk, "status": txn.status}, status=201)
 
 
@@ -1161,6 +1165,9 @@ class SendToBankView(Base):
         over = check_daily_limit(request.user, amount + core.get_withdrawal_fee(amount), currency)
         if over:
             return over
+        over = check_monthly_bank_limit(request.user, amount, currency)
+        if over:
+            return over
 
         account = BankAccount.objects.filter(user=request.user, is_active=True, pk=request.data.get("bank_account_id") or 0).first()
         if account is None and request.data.get("account_number") and request.data.get("bank_code"):
@@ -1177,6 +1184,14 @@ class SendToBankView(Base):
         status = {"success": 201, "warning": 202, "error": 400}[level]
         # 202 = submitted but unconfirmed: the balance is held and settles by webhook. The app re-fetches /transactions/.
         return Response({"level": level, "message": message}, status=status)
+
+
+class LimitsView(Base):
+    """What the Pocket screens show: level, limits, how much is used, and the levels ladder."""
+
+    def get(self, request):
+        data = pocket_summary(request.user)
+        return Response({"limits": data})
 
 
 class TopUpLinkView(Base):
@@ -1197,6 +1212,9 @@ class TopUpLinkView(Base):
         home = core.get_default_currency(request.user)
         if home and home.pk != currency.pk:
             return err("currency_mismatch", f"Your wallet holds {home.code}. You can only add {home.code}.")
+        full = check_pocket_room(request.user, amount, currency)
+        if full:
+            return full
         wallet = core.get_or_create_wallet(request.user, currency)
         fee = core.get_topup_fee(amount, currency)
         txn = PheralTransaction.objects.create(
@@ -1581,6 +1599,7 @@ urlpatterns = [
     path("bills/data/", BuyDataView.as_view()),
     path("bills/<str:reference>/sync/", BillSyncView.as_view()),
     path("send/bank/", SendToBankView.as_view()),
+    path("limits/", LimitsView.as_view()),
     path("banks/", BanksView.as_view()),
     path("banks/saved/", SavedBankAccountsView.as_view()),
     path("banks/resolve/", ResolveBankView.as_view()),

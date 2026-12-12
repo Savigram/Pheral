@@ -466,6 +466,9 @@ TERMII_BASE_URL = os.environ.get("TERMII_BASE_URL", "https://api.ng.termii.com")
 
 # Money safety. DAILY_SEND_LIMIT is in naira per user per day; 0 turns it off. Set it for the beta (e.g. 20000).
 DAILY_SEND_LIMIT = os.environ.get("DAILY_SEND_LIMIT", "0")
+# Pocket levels, naira, "cap:daily_send:monthly_to_bank" for level 1 then level 2 (0 = no limit on that number).
+# Level 1 = phone only, level 2 = BVN given. DAILY_SEND_LIMIT above (if > 0) overrides the daily number for everyone.
+POCKET_LEVELS = os.environ.get("POCKET_LEVELS", "50000:20000:20000,200000:50000:100000")
 # Wallets every user gets (comma separated currency codes that exist and are active in the admin).
 WALLET_CURRENCIES = os.environ.get("WALLET_CURRENCIES", "NGN,USD")
 # Your estimated commission on airtime/data, as a percent of the sale, recorded as revenue (0 = don't record).
