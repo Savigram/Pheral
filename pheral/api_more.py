@@ -981,7 +981,7 @@ class VirtualAccountView(Base):
             "email": request.user.email or f"{request.user.username}@pheral.app", "is_permanent": True,
             "bvn": bvn, "tx_ref": tx_ref, "phonenumber": request.user.phone_number,
             "firstname": request.user.first_name, "lastname": request.user.last_name,
-            "narration": f"Pheral - {request.user.username}"})
+            "narration": f"Pheral - {core.virtual_account_display_name(request.user)}"})
         if outcome == core.BILL_UNKNOWN:
             return err("provider_unreachable", "Could not reach the payment network. Try again.", 502)
         if outcome == core.BILL_FAILED:
