@@ -1,0 +1,59 @@
+{% extends "legal/base.html" %}
+{% block title %}Privacy Policy{% endblock %}
+{% block body %}
+<h1>Privacy Policy</h1>
+<p class="muted">Last updated: {{ updated }}</p>
+<p>Pheral is a private messaging app made in Nigeria. This page explains what information {{ legal_name }} ("Pheral", "we") collects, why, who we share it with, and the choices you have. We handle your information in line with the Nigeria Data Protection Act 2023.</p>
+
+<h2>What we collect</h2>
+<ul>
+  <li><b>Account details:</b> your phone number, name, username, optional photo and bio, and your PIN (stored only in scrambled form, never as plain text).</li>
+  <li><b>Your messages and media:</b> chats, groups, photos, voice notes, files and statuses you send, stored so they reach the people you send them to.</li>
+  <li><b>Your contacts:</b> if you allow it, the names and phone numbers in your phone contacts are sent to us to find which of your friends are on Pheral. We use them for that and keep the ones that match.</li>
+  <li><b>Pocket and payments:</b> payment records such as amounts, dates, references, and the bank details you choose to save. To open your top-up account, the Bank Verification Number (BVN) you enter is passed to our payment partner. Pheral does not keep your BVN.</li>
+  <li><b>Device and usage:</b> a push-notification token for your phone, when you were last online, and basic technical logs used to keep the service working and secure.</li>
+</ul>
+
+<h2>How we use it</h2>
+<ul>
+  <li>To run the app: deliver messages, show your contacts, and process payments.</li>
+  <li>To keep Pheral safe: prevent fraud, abuse and spam, and meet legal duties.</li>
+  <li>To send you notifications about messages, payments and your account.</li>
+  <li>To fix problems and improve the app.</li>
+</ul>
+<p>We do not sell your personal information, and we do not show third-party advertising.</p>
+
+<h2>Who we share it with</h2>
+<p>Only the service providers we need to run Pheral, and only what they need:</p>
+<ul>
+  <li><b>Flutterwave</b> processes payments, bank transfers, airtime and data purchases, and issues your top-up account.</li>
+  <li><b>Cloudinary</b> stores photos, files and other media.</li>
+  <li><b>Google Firebase</b> delivers push notifications.</li>
+  <li><b>Our SMS provider</b> sends your verification codes.</li>
+  <li><b>Our hosting provider</b> runs our servers.</li>
+</ul>
+<p>We may also share information when the law requires it, for example a valid request from a Nigerian authority or regulator, or to protect people from fraud or harm.</p>
+
+<h2>Messages and security</h2>
+<p>Messages and files travel over encrypted connections. They are stored on our servers so you can use Pheral on a new phone and so messages can be delivered. Messages are not currently end-to-end encrypted. With disappearing messages, the text of a message is removed from our servers when its timer ends, and attached files are cleared in our routine clean-ups. Anyone in a chat could still have copied or screenshotted a message before then.</p>
+
+<h2>How long we keep it</h2>
+<p>We keep your information while your account is open. Payment records are kept for as long as the law requires, even after you close your account, but without your personal details attached. When you delete your account, we remove your profile, contacts, statuses and the words of your messages, as described on our <a href="/delete-account/">account deletion page</a>.</p>
+
+<h2>Your choices and rights</h2>
+<ul>
+  <li>Change your name, photo and bio in the app at any time.</li>
+  <li>Turn off contacts access in your phone settings.</li>
+  <li>Turn off notifications in the app or your phone.</li>
+  <li>Ask us what information we hold about you, ask us to correct it, or delete your account from Settings.</li>
+</ul>
+
+<h2>Children</h2>
+<p>Pheral is not meant for children under 16, and Pocket is only for adults (18 and over). If you think a child has made an account, contact us and we will remove it.</p>
+
+<h2>Changes</h2>
+<p>If we change this policy in a way that matters, we will tell you in the app before it takes effect.</p>
+
+<h2>Contact us</h2>
+<p>{% if support_email %}Email <a href="mailto:{{ support_email }}">{{ support_email }}</a>.{% else %}Reach us through the Help option in the Pheral app.{% endif %}</p>
+{% endblock %}

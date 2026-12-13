@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Pheral{% endblock %} | Pheral</title>
+<style>
+  :root { --ink:#141414; --muted:#6E6E73; --line:#EEEEEF; --orange:#FF6B1A; --field:#F5F5F6; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Inter, "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:#fff; line-height:1.6; -webkit-font-smoothing:antialiased; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 32px 20px 80px; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:20px; margin-bottom:34px; }
+  .tile { width:34px; height:34px; border-radius:10px; background:var(--orange); display:flex; align-items:center; justify-content:center; }
+  .tile svg { width:19px; height:19px; color:#fff; }
+  h1 { font-size:32px; letter-spacing:-0.8px; margin:0 0 6px; }
+  h2 { font-size:19px; margin:34px 0 6px; }
+  p, li { font-size:16px; color:#2b2b2e; }
+  .muted { color:var(--muted); font-size:14px; }
+  ul { padding-left: 22px; }
+  .box { background:var(--field); border-radius:14px; padding:16px 18px; margin:20px 0; }
+  a { color:#C2410C; }
+  footer { margin-top:50px; padding-top:20px; border-top:1px solid var(--line); font-size:13px; color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 3C6.9 3 3 6.6 3 11c0 2.2 1 4.2 2.6 5.6L5 21l4.3-2c.9.2 1.8.3 2.7.3 5.1 0 9-3.6 9-8s-3.9-8.3-9-8.3z"/></svg></div>Pheral</div>
+  {% block body %}{% endblock %}
+  <footer>
+    <a href="/privacy/">Privacy Policy</a> &nbsp;·&nbsp; <a href="/terms/">Terms of Use</a> &nbsp;·&nbsp; <a href="/delete-account/">Delete your account</a>
+    <p>Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutterwave.</p>
+  </footer>
+</div>
+</body>
+</html>

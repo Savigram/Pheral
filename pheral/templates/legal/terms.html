@@ -1,0 +1,46 @@
+{% extends "legal/base.html" %}
+{% block title %}Terms of Use{% endblock %}
+{% block body %}
+<h1>Terms of Use</h1>
+<p class="muted">Last updated: {{ updated }}</p>
+<div class="box"><b>In short:</b> Pheral is a private messaging app. Pocket is a small feature for sending and receiving money inside your chats. Pheral is not a bank. Payments in Pocket are processed by Flutterwave.</div>
+
+<h2>1. Who can use Pheral</h2>
+<p>You must be at least 16 to use Pheral, and at least 18 to use Pocket. You must give true information and keep your phone number and PIN to yourself. You are responsible for what happens on your account.</p>
+
+<h2>2. What Pheral is, and is not</h2>
+<p>Pheral lets you message people, join groups, share statuses, and use Pocket. Pheral is not a bank and does not offer banking services. Pocket shows a balance for payments inside the app. Payments, transfers, airtime and data are processed by Flutterwave and its partners, and are subject to their rules as well as these terms.</p>
+
+<h2>3. Pocket</h2>
+<ul>
+  <li>Pocket has limits on how much it can hold and how much you can send. You can see them in the app under "Your limits". We can change them to comply with the law or protect users.</li>
+  <li>Fees, and exchange rates for Send abroad, are shown before you confirm a payment.</li>
+  <li>Payments you confirm with your PIN cannot normally be cancelled. Check the details before you confirm. If a payment fails, the money returns to your Pocket.</li>
+  <li>We may hold, delay or refuse a payment, or ask for more information, to prevent fraud or meet legal duties.</li>
+  <li>Money added above your limit may be held until we release it or return it.</li>
+</ul>
+
+<h2>4. Pheral Star</h2>
+<p>Pheral Star is an optional paid badge with extra perks. It is paid from your Pocket for one month at a time and does not renew automatically. The price is shown before you pay. Star payments are not refundable unless the law requires it.</p>
+
+<h2>5. How you must behave</h2>
+<p>Do not use Pheral to break the law, harass or threaten people, share content that exploits children, spread scams or fake payment requests, send spam, impersonate others, or try to break or misuse the service. We may remove content, limit features, or close accounts that break these rules.</p>
+
+<h2>6. Your content</h2>
+<p>You own what you send. You give us permission to store it and deliver it to the people you send it to, and nothing more. Do not send content you do not have the right to share.</p>
+
+<h2>7. Disappearing messages</h2>
+<p>When you or a chat member turns on disappearing messages, new messages are removed after the chosen time. We cannot stop someone from copying or screenshotting a message before it disappears.</p>
+
+<h2>8. Closing your account</h2>
+<p>You can delete your account at any time from Settings, once your Pocket balance is zero. We may suspend or close accounts that break these terms or the law.</p>
+
+<h2>9. Our responsibility</h2>
+<p>We work hard to keep Pheral running, but we cannot promise it will always be available or error-free. To the extent the law allows, we are not responsible for losses caused by things outside our control, such as network failures or the actions of payment partners, and our liability to you is limited to the amount you paid us in the last 12 months. Nothing here limits rights you have under Nigerian law that cannot be limited.</p>
+
+<h2>10. Changes and law</h2>
+<p>We may update these terms and will tell you in the app when we do. Continuing to use Pheral after a change means you accept it. These terms are governed by the laws of the Federal Republic of Nigeria.</p>
+
+<h2>Contact</h2>
+<p>{% if support_email %}Email <a href="mailto:{{ support_email }}">{{ support_email }}</a>.{% else %}Reach us through the Help option in the Pheral app.{% endif %}</p>
+{% endblock %}

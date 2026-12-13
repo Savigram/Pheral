@@ -2,11 +2,20 @@
 
 Mounted in config/urls.py next to the other API modules:  path("api/v1/", include("pheral.features"))
 """
+import hashlib
+import ipaddress
 import logging
+import socket
 from datetime import timedelta
 from decimal import Decimal
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+
+import requests
+from django.core.cache import cache
 
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.urls import path
 from django.utils import timezone
@@ -16,8 +25,9 @@ from . import views as core
 from .api import Base, MoneyThrottle, avatar_of, direct_peer, err, idempotent
 from .consumers import broadcast_reaction
 from .guards import blocked_between, blocked_response
-from .models import (Currency, Message, MessageReaction, Notification, PheralStar, PheralTransaction,
-                     RevenueRecord, send_mobile_push)
+from .models import (Contact, Conversation, ConversationParticipant, Currency, Message, MessageReaction, Notification, PheralStar, PheralTransaction,
+                     RevenueRecord, PushDevice, Status, User, VirtualAccount, Wallet, send_mobile_push)
+from . import presence_core
 from .pin_core import requires_pin
 from .star_core import forget_star_cache, star_price_ngn
 
@@ -181,8 +191,254 @@ class StarView(Base):
                          "paid": str(amount), "symbol": currency.symbol}, status=201)
 
 
+# ============================================================
+# DELETE ACCOUNT
+# ============================================================
+
+class DeleteAccountView(Base):
+    """POST {"pin": "..."}: close the account for good. Required by Google Play.
+
+    Money safety first: nothing is deleted while there is balance or an unfinished payment.
+    Payment records are kept (we must keep them by law) but stripped of the person's identity;
+    everything else personal is removed or blanked.
+    """
+    throttle_classes = [MoneyThrottle]
+
+    @requires_pin
+    def post(self, request):
+        user = request.user
+        balance = [w for w in Wallet.objects.filter(user=user).select_related("currency") if w.balance > 0]
+        if balance:
+            w = balance[0]
+            return err("balance_left", f"Move your {w.currency.symbol}{w.balance:,.2f} out of Pocket first, "
+                                       "then you can delete your account.", 409)
+        if PheralTransaction.objects.filter(Q(sender=user) | Q(recipient=user),
+                                            status=PheralTransaction.Status.PENDING).exists():
+            return err("pending_payment", "You have a payment still in progress. Try again once it finishes.", 409)
+
+        with transaction.atomic():
+            # 1. Sign every device out for good.
+            try:
+                from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+                for t in OutstandingToken.objects.filter(user=user):
+                    BlacklistedToken.objects.get_or_create(token=t)
+            except Exception:
+                logger.exception("Could not blacklist tokens for user %s", user.pk)
+            PushDevice.objects.filter(user=user).update(is_active=False)
+
+            # 2. Groups: hand over admin if this person was the only one, then leave.
+            for part in ConversationParticipant.objects.filter(
+                    user=user, conversation__conversation_type=Conversation.ConversationType.GROUP):
+                if part.is_admin and not ConversationParticipant.objects.filter(
+                        conversation=part.conversation, is_admin=True).exclude(user=user).exists():
+                    heir = (ConversationParticipant.objects.filter(conversation=part.conversation)
+                            .exclude(user=user).order_by("joined_at").first())
+                    if heir:
+                        heir.is_admin = True
+                        heir.save(update_fields=["is_admin"])
+                part.delete()
+
+            # 3. Personal content: contacts, statuses, reactions, Star, and the words of their messages
+            #    (payment cards stay, they are financial records).
+            Contact.objects.filter(Q(owner=user) | Q(contact_user=user)).delete()
+            Status.objects.filter(user=user).delete()
+            MessageReaction.objects.filter(user=user).delete()
+            PheralStar.objects.filter(user=user).delete()
+            Message.objects.filter(sender=user, is_deleted=False).exclude(
+                message_type__in=("payment", "money", "request", "collection", "system")).update(is_deleted=True, content="")
+            VirtualAccount.objects.filter(user=user).update(is_active=False)
+
+            # 4. The account itself: blanked, locked, and the phone number freed for anyone to sign up with.
+            user.is_active = False
+            user.is_active_user = False
+            user.username = f"deleted{user.pk}"
+            user.phone_number = f"deleted:{user.pk}"
+            user.first_name = "Deleted"
+            user.last_name = "account"
+            user.email = None
+            user.bio = ""
+            user.avatar = None
+            user.pin_hash = ""
+            user.referral_code = None
+            user.set_unusable_password()
+            user.save()
+        forget_star_cache()
+        return Response({"deleted": True})
+
+# ============================================================
+# ONLINE / LAST SEEN
+# ============================================================
+
+class PresenceView(Base):
+    """GET /users/<username>/presence/ -> {"hidden", "online", "last_seen"}.
+
+    Like WhatsApp: if either of you hides it, neither sees the other's. Blocked people see nothing.
+    """
+
+    def get(self, request, username):
+        other = get_object_or_404(User, username__iexact=username.lstrip("@"), is_active=True)
+        me = request.user
+        if other.pk == me.pk:
+            return Response({"hidden": False, "online": True, "last_seen": None})
+        if blocked_between(me, other) or me.hide_presence or other.hide_presence:
+            return Response({"hidden": True, "online": False, "last_seen": None})
+        seen = other.last_seen
+        return Response({"hidden": False, "online": presence_core.is_online(other.pk),
+                         "last_seen": seen.isoformat() if seen else None})
+
+
+class PrivacyView(Base):
+    """GET/PATCH /privacy/ -> {"hide_presence": bool}."""
+
+    def get(self, request):
+        return Response({"hide_presence": bool(request.user.hide_presence)})
+
+    def patch(self, request):
+        value = request.data.get("hide_presence")
+        if isinstance(value, str):
+            value = value.strip().lower() in ("1", "true", "yes", "on")
+        if value is None:
+            return err("invalid", "hide_presence is required.")
+        request.user.hide_presence = bool(value)
+        request.user.save(update_fields=["hide_presence"])
+        return Response({"hide_presence": bool(request.user.hide_presence)})
+
+
+# ============================================================
+# LINK PREVIEWS
+# ============================================================
+
+PREVIEW_MAX_BYTES = 400 * 1024
+PREVIEW_UA = "Mozilla/5.0 (compatible; PheralLinkPreview/1.0; +https://pheral-ydzk.onrender.com)"
+
+
+def _host_is_public(host):
+    """False for anything that points inside our own network (stops people using us to probe it)."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+class _HeadParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.title = ""
+        self._in_title = False
+        self.done = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            key = (a.get("property") or a.get("name") or "").lower()
+            if key and a.get("content") and key not in self.meta:
+                self.meta[key] = a["content"].strip()
+        elif tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        elif tag == "head":
+            self.done = True
+
+    def handle_data(self, data):
+        if self._in_title and len(self.title) < 300:
+            self.title += data
+
+
+def fetch_link_preview(url):
+    """Returns {"url","title","description","image","site"} or None. Never raises."""
+    current = url
+    try:
+        for _ in range(4):                                   # follow a few redirects, checking each hop
+            parts = urlparse(current)
+            if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+                return None
+            if parts.port not in (None, 80, 443) or not _host_is_public(parts.hostname):
+                return None
+            r = requests.get(current, headers={"User-Agent": PREVIEW_UA, "Accept": "text/html,*/*;q=0.5"},
+                             timeout=(3, 4), stream=True, allow_redirects=False)
+            if r.is_redirect or r.is_permanent_redirect:
+                nxt = r.headers.get("Location")
+                r.close()
+                if not nxt:
+                    return None
+                current = urljoin(current, nxt)
+                continue
+            break
+        else:
+            return None
+        if r.status_code >= 400 or "html" not in (r.headers.get("Content-Type") or "").lower():
+            r.close()
+            return None
+        body = b""
+        for chunk in r.iter_content(16384):
+            body += chunk
+            if len(body) >= PREVIEW_MAX_BYTES or b"</head>" in body.lower():
+                break
+        r.close()
+        enc = r.encoding or "utf-8"
+        parser = _HeadParser()
+        parser.feed(body.decode(enc, errors="replace"))
+        m = parser.meta
+        title = m.get("og:title") or m.get("twitter:title") or parser.title.strip()
+        if not title:
+            return None
+        image = m.get("og:image") or m.get("twitter:image") or ""
+        if image:
+            image = urljoin(current, image)
+            if urlparse(image).scheme not in ("http", "https"):
+                image = ""
+        return {
+            "url": url,
+            "title": title[:160],
+            "description": (m.get("og:description") or m.get("twitter:description") or m.get("description") or "")[:240],
+            "image": image[:500],
+            "site": (m.get("og:site_name") or urlparse(current).hostname or "")[:80],
+        }
+    except Exception:
+        logger.info("link preview failed for %s", url, exc_info=True)
+        return None
+
+
+class LinkPreviewView(Base):
+    """GET /link-preview/?url=...  Cached for a day. Returns {"preview": null} when there is nothing to show."""
+
+    def get(self, request):
+        url = (request.query_params.get("url") or "").strip()
+        if not url or len(url) > 800 or not url.lower().startswith(("http://", "https://")):
+            return err("invalid", "Send a web address.")
+        rate_key = f"lp_rate:{request.user.pk}"
+        n = cache.get(rate_key, 0)
+        if n >= 30:
+            return err("throttled", "Too many previews, try again in a minute.", 429)
+        cache.set(rate_key, n + 1, 60)
+        key = "lp:" + hashlib.sha1(url.encode()).hexdigest()
+        hit = cache.get(key)
+        if hit is None:
+            data = fetch_link_preview(url)
+            hit = data or {}
+            cache.set(key, hit, 86400 if data else 3600)
+        return Response({"preview": hit or None})
+
+
 urlpatterns = [
     path("messages/<int:pk>/react/", ReactView.as_view()),
     path("messages/<int:pk>/reactions/", ReactionListView.as_view()),
     path("star/", StarView.as_view()),
+    path("account/delete/", DeleteAccountView.as_view()),
+    path("users/<str:username>/presence/", PresenceView.as_view()),
+    path("privacy/", PrivacyView.as_view()),
+    path("link-preview/", LinkPreviewView.as_view()),
 ]

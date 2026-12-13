@@ -39,6 +39,7 @@ class User(AbstractUser):
     is_phone_verified = models.BooleanField(default=False)
     is_active_user = models.BooleanField(default=True)
     last_seen = models.DateTimeField(null=True, blank=True)
+    hide_presence = models.BooleanField(default=False)  # hides my online / last seen, and theirs from me
     home_state = models.CharField(max_length=40, blank=True, db_index=True)
     home_city = models.CharField(max_length=60, blank=True)
     referral_code = models.CharField(max_length=16, unique=True, null=True, blank=True, db_index=True)

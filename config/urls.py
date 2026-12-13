@@ -4,7 +4,7 @@ from django.contrib import admin
 from django.http import HttpResponse
 from django.urls import include, path
 
-from pheral import api_more, features, views
+from pheral import api_more, features, legal, views
 
 
 def healthz(request):
@@ -14,7 +14,11 @@ def healthz(request):
 
 urlpatterns = [
     path("healthz/", healthz),
+    path("privacy/", legal.privacy),
+    path("terms/", legal.terms),
+    path("delete-account/", legal.delete_account),
     path("join/<str:code>/", api_more.join_page),
+    path("u/<str:username>/", legal.user_page),
     path("admin/", admin.site.urls),
     path("", include("pheral.urls")),
 

@@ -1,0 +1,29 @@
+{% extends "legal/base.html" %}
+{% block title %}Delete your account{% endblock %}
+{% block body %}
+<h1>Delete your Pheral account</h1>
+<p class="muted">Last updated: {{ updated }}</p>
+
+<h2>How to delete it</h2>
+<ol>
+  <li>Open Pheral and go to <b>Settings</b>, then <b>Security &amp; PIN</b>.</li>
+  <li>Tap <b>Delete my account</b>.</li>
+  <li>Enter your PIN to confirm.</li>
+</ol>
+<div class="box">Your Pocket balance must be zero first. If you still have money in Pocket, move it to your bank, then delete your account. We will not delete an account while a payment is still in progress.</div>
+
+<h2>What is deleted</h2>
+<ul>
+  <li>Your name, username, photo, bio and phone number from your profile (your phone number is freed up).</li>
+  <li>Your contacts, statuses, reactions and Pheral Star.</li>
+  <li>The words of messages you sent. People you chatted with will see "Deleted account".</li>
+  <li>You are removed from all groups.</li>
+  <li>You are signed out on every device and cannot sign back in.</li>
+</ul>
+
+<h2>What we keep</h2>
+<p>Payment records (amounts, dates and references) are kept for as long as the law requires, but without your name or phone number attached.</p>
+
+<h2>Cannot open the app?</h2>
+<p>{% if support_email %}Email <a href="mailto:{{ support_email }}">{{ support_email }}</a> from the contact details of your account{% else %}Contact us through the Pheral app{% endif %} and ask us to delete your account. We may need to confirm it is you first.</p>
+{% endblock %}

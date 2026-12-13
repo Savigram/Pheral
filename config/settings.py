@@ -486,3 +486,7 @@ SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]
 
 # Pheral Star: price of one month in naira (about one US dollar). Override with the STAR_PRICE_NGN env var.
 STAR_PRICE_NGN = int(os.environ.get("STAR_PRICE_NGN", "1500"))
+
+# Shown on the public Privacy / Terms pages. Set both on Render.
+LEGAL_NAME = os.environ.get("LEGAL_NAME", "Pheral")
+SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "")

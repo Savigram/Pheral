@@ -665,11 +665,35 @@ class InboxConsumer(AsyncWebsocketConsumer):
         self.user_id = user.id
         self.group = inbox_group(user.id)
         await self.channel_layer.group_add(self.group, self.channel_name)
+        await self.presence(True)
 
     async def disconnect(self, close_code):
         if self.group:
             await self.channel_layer.group_discard(self.group, self.channel_name)
             self.group = None
+        if self.user_id:
+            await self.presence(False)
+
+    @database_sync_to_async
+    def presence(self, online):
+        """Online while the app's live connection is up; remember the moment it went away."""
+        try:
+            from . import presence_core
+            if online:
+                presence_core.mark_online(self.user_id)
+            else:
+                presence_core.mark_offline(self.user_id)
+            presence_core.touch_last_seen(self.user_id)
+        except Exception:
+            logger.exception("presence update failed")
+
+    @database_sync_to_async
+    def heartbeat(self):
+        try:
+            from . import presence_core
+            presence_core.mark_online(self.user_id)
+        except Exception:
+            logger.exception("presence heartbeat failed")
 
     async def receive(self, text_data=None, bytes_data=None):
         # A tiny "ping" keeps proxies from idling the socket out.
@@ -681,6 +705,9 @@ class InboxConsumer(AsyncWebsocketConsumer):
         try:
             data = json.loads(text_data)
         except (ValueError, TypeError):
+            return
+        if isinstance(data, dict) and data.get("type") == "presence":
+            await self.heartbeat()
             return
         if not isinstance(data, dict) or data.get("type") != "typing":
             return
