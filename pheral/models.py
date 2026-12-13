@@ -242,6 +242,7 @@ class PheralTransaction(models.Model):
         AIRTIME = "airtime", "Airtime"
         DATA = "data", "Data"
         CARD_FUNDING = "card_funding", "Card Funding"   # views.py already uses this; it was missing
+        STAR = "star", "Pheral Star"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -333,6 +334,8 @@ class Conversation(models.Model):
     # Groups: a link anyone can use to join, and an "announcements only" switch for admins.
     invite_code = models.CharField(max_length=24, unique=True, null=True, blank=True)
     only_admins_post = models.BooleanField(default=False)
+    # Disappearing messages: 0 = off, else the number of seconds a NEW message lives.
+    disappear_seconds = models.PositiveIntegerField(default=0)
 
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -407,6 +410,8 @@ class Message(models.Model):
     # Set by the mobile app (one UUID per send). A retry after a dropped connection finds the
     # first copy instead of posting the message twice.
     client_id = models.CharField(max_length=64, blank=True, default="")
+    # Disappearing messages: after this moment the message is deleted for everyone.
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -419,6 +424,14 @@ class Message(models.Model):
             ),
         ]
         indexes = [models.Index(fields=["conversation", "-id"], name="msg_conv_id_desc")]
+
+    def save(self, *args, **kwargs):
+        # One place sets the timer, so every way of sending a message (socket, API, payments) obeys it.
+        if self._state.adding and self.expires_at is None and self.message_type in ("text", "image", "video", "file", "voice"):
+            seconds = Conversation.objects.filter(pk=self.conversation_id).values_list("disappear_seconds", flat=True).first() or 0
+            if seconds:
+                self.expires_at = timezone.now() + timezone.timedelta(seconds=seconds)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"Message {self.pk}"
@@ -438,6 +451,49 @@ class MessageRead(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["message", "user"], name="unique_message_read"),
         ]
+
+
+# ============================================================
+# MESSAGE REACTION
+# ============================================================
+
+class MessageReaction(models.Model):
+    """One emoji per person per message. Picking another emoji replaces it; the same one removes it."""
+
+    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="reactions")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="message_reactions")
+    emoji = models.CharField(max_length=16)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["message", "user"], name="unique_reaction_per_user"),
+        ]
+
+    def __str__(self):
+        return f"{self.user_id} {self.emoji} on {self.message_id}"
+
+
+# ============================================================
+# PHERAL STAR
+# ============================================================
+
+class PheralStar(models.Model):
+    """The Star badge. Paid from the person's Pocket; lasts one month per payment and stacks if renewed early."""
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="star")
+    started_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(db_index=True)
+    last_transaction = models.ForeignKey(PheralTransaction, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    granted_free = models.BooleanField(default=False)     # given by an admin, not bought
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def is_active(self):
+        return self.expires_at > timezone.now()
+
+    def __str__(self):
+        return f"Star {self.user_id} until {self.expires_at:%Y-%m-%d}"
 
 
 # ============================================================
@@ -1215,6 +1271,7 @@ class RevenueRecord(models.Model):
         JOB_FEE = "job_fee", "Job Fee"
         SPONSORED_POST = "sponsored_post", "Sponsored Post"
         GENZ_BADGE = "genz_badge", "GenZ Badge"
+        STAR = "star", "Pheral Star"
         PRO_SUBSCRIPTION = "pro_subscription", "Pheral Pro"
         AI = "ai", "AI"
         FLOAT = "float", "Float Income"

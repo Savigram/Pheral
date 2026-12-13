@@ -43,10 +43,12 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from . import views as core
-from .consumers import broadcast_job_event, broadcast_read, notify_user, serialize_job, serialize_message
+from .consumers import (broadcast_disappear, broadcast_job_event, broadcast_read, notify_user, serialize_job,
+                        serialize_message)
 from .guards import (blocked_between, blocked_ids, blocked_response, check_daily_limit, check_monthly_bank_limit,
                      check_pocket_room, pocket_summary)
 from .pin_core import requires_pin
+from .star_core import DISAPPEAR_CHOICES, purge_expired_messages, star_user_ids
 from .geo import CITY_SUGGESTIONS, STATE_CHOICES, guess_state, normalize_state, state_label
 from .models import (
     BankAccount, Block, Contact, Conversation, ConversationParticipant, Currency, HireJob, HireRequest, Message,
@@ -138,7 +140,8 @@ def avatar_of(user):
 
 
 def user_brief(user):
-    return {"id": user.pk, "username": user.username, "name": user.display_name, "avatar": avatar_of(user)}
+    return {"id": user.pk, "username": user.username, "name": user.display_name, "avatar": avatar_of(user),
+            "star": user.pk in star_user_ids()}
 
 
 def user_full(user):
@@ -435,6 +438,8 @@ def message_json(message, user):
 class ConversationsView(Base):
     def get(self, request):
         u = request.user
+        purge_expired_messages()
+        stars = star_user_ids()
         newest = (Message.objects.filter(conversation=OuterRef("conversation_id"), is_deleted=False,
                                          created_at__gt=Coalesce(OuterRef("cleared_at"), EPOCH))
                   .order_by("-created_at"))
@@ -472,6 +477,8 @@ class ConversationsView(Base):
                 "avatar": group_avatar if group else (avatar_of(other) if other else None),
                 "other_user_id": other.pk if other else None,
                 "other_username": other.username if other else None,
+                "other_star": bool(other and other.pk in stars),
+                "disappear_seconds": c.disappear_seconds,
                 "last_message": ({"type": m.message_type, "content": m.content, "mine": m.sender_id == u.pk,
                                   "at": m.created_at.isoformat()} if m else None),
                 "unread": p.unread, "pinned": p.is_pinned, "muted": p.is_muted, "archived": p.is_archived,
@@ -494,7 +501,29 @@ class ConversationDetailView(Base):
                 changed.append(field)
         if changed:
             part.save(update_fields=changed)
-        return Response({"pinned": part.is_pinned, "muted": part.is_muted, "archived": part.is_archived})
+        conv = part.conversation
+        if "disappear_seconds" in request.data:
+            try:
+                seconds = int(request.data["disappear_seconds"])
+            except (TypeError, ValueError):
+                return err("invalid", "Choose a valid timer.")
+            if seconds not in DISAPPEAR_CHOICES:
+                return err("invalid", "Choose off, 24 hours, 7 days or 90 days.")
+            if conv.conversation_type == Conversation.ConversationType.GROUP and not part.is_admin:
+                return err("admins_only", "Only group admins can change this.", 403)
+            if seconds != conv.disappear_seconds:
+                conv.disappear_seconds = seconds
+                conv.save(update_fields=["disappear_seconds", "updated_at"])
+                label = {86400: "24 hours", 7 * 86400: "7 days", 90 * 86400: "90 days"}.get(seconds)
+                who = request.user.first_name or request.user.username
+                note = Message.objects.create(
+                    conversation=conv, sender=request.user, message_type="system",
+                    content=(f"{who} turned on disappearing messages: {label}" if seconds
+                             else f"{who} turned off disappearing messages"))
+                core.push_message(note)
+                transaction.on_commit(lambda: broadcast_disappear(conv.pk, seconds, request.user.pk))
+        return Response({"pinned": part.is_pinned, "muted": part.is_muted, "archived": part.is_archived,
+                         "disappear_seconds": conv.disappear_seconds})
 
 
 class StartChatView(Base):
@@ -560,8 +589,11 @@ class MessagesView(Base):
 
     def get(self, request, pk):
         conv, part = self._conv(request, pk)
+        purge_expired_messages()
         limit = min(qint(request, "limit") or 40, 100)
-        qs = Message.objects.filter(conversation=conv).select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency")
+        qs = (Message.objects.filter(conversation=conv)
+              .select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency")
+              .prefetch_related("reactions"))
         if part.cleared_at:
             qs = qs.filter(created_at__gt=part.cleared_at)
         q = request.query_params.get("q", "").strip()

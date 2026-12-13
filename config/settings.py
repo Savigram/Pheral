@@ -483,3 +483,6 @@ TWILIO_FROM_NUMBER = os.environ.get("TWILIO_FROM_NUMBER", "")                   
 
 # Render's health check hits plain http inside the network; do not redirect it.
 SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]
+
+# Pheral Star: price of one month in naira (about one US dollar). Override with the STAR_PRICE_NGN env var.
+STAR_PRICE_NGN = int(os.environ.get("STAR_PRICE_NGN", "1500"))

@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from .models import Conversation, ConversationParticipant, Message, MessageRead
 from .geo import state_slug
+from .star_core import star_user_ids
 
 logger = logging.getLogger("pheral")
 
@@ -80,6 +81,14 @@ def _collection_summary(message):
         return None
 
 
+def reaction_summary(message):
+    """[{"emoji", "count", "user_ids"}]. Uses prefetch_related("reactions") when the caller did it."""
+    grouped = {}
+    for r in message.reactions.all():
+        grouped.setdefault(r.emoji, []).append(r.user_id)
+    return [{"emoji": e, "count": len(ids), "user_ids": ids} for e, ids in grouped.items()]
+
+
 def serialize_message(message):
     """
     The ONE place a Message becomes the JSON the browser expects.
@@ -131,6 +140,9 @@ def serialize_message(message):
         "payment": _payment_summary(message),
         "request": _request_summary(message),
         "collection": _collection_summary(message),
+        "reactions": reaction_summary(message),
+        "expires_iso": message.expires_at.isoformat() if message.expires_at else None,
+        "sender_star": message.sender_id in star_user_ids() if message.sender_id else False,
     }
 
 
@@ -171,6 +183,38 @@ def notify_inboxes(conversation_id, payload):
             inbox_group(user_id),
             {"type": "inbox_event", "conversation_id": conversation_id, "message": payload},
         )
+
+
+def broadcast_reaction(message):
+    """Live update after someone reacts or removes a reaction. Sync-only; call after the DB write."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        payload = {"message_id": message.pk, "conversation_id": message.conversation_id,
+                   "reactions": reaction_summary(message)}
+        async_to_sync(layer.group_send)(f"chat_{message.conversation_id}", {"type": "reaction_event", **payload})
+        user_ids = ConversationParticipant.objects.filter(conversation_id=message.conversation_id).values_list("user_id", flat=True)
+        for user_id in user_ids:
+            async_to_sync(layer.group_send)(inbox_group(user_id), {"type": "inbox_reaction_event", **payload})
+    except Exception:
+        logger.exception("broadcast_reaction failed")
+
+
+def broadcast_disappear(conversation_id, seconds, by_user_id):
+    """Tell everyone in the chat the disappearing-message timer changed. Sync-only."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        user_ids = ConversationParticipant.objects.filter(conversation_id=conversation_id).values_list("user_id", flat=True)
+        for user_id in user_ids:
+            async_to_sync(layer.group_send)(
+                inbox_group(user_id),
+                {"type": "inbox_disappear_event", "conversation_id": conversation_id,
+                 "seconds": seconds, "by_user_id": by_user_id})
+    except Exception:
+        logger.exception("broadcast_disappear failed")
 
 
 def broadcast_read(conversation_id, reader_id, message_id):
@@ -353,6 +397,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
     async def read_receipt_event(self, event):
         if event.get("reader_id") == self.user_id:
             return
+        await self.send(text_data=json.dumps(event))
+
+    async def reaction_event(self, event):
         await self.send(text_data=json.dumps(event))
 
     # ---------------- DB ----------------
@@ -686,6 +733,22 @@ class InboxConsumer(AsyncWebsocketConsumer):
             "conversation_id": event["conversation_id"],
             "user_id": event["user_id"],
             "typing": event["typing"],
+        }))
+
+    async def inbox_reaction_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "reaction",
+            "conversation_id": event["conversation_id"],
+            "message_id": event["message_id"],
+            "reactions": event["reactions"],
+        }))
+
+    async def inbox_disappear_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "disappear",
+            "conversation_id": event["conversation_id"],
+            "seconds": event["seconds"],
+            "by_user_id": event["by_user_id"],
         }))
 
     async def inbox_read_event(self, event):

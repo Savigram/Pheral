@@ -37,6 +37,8 @@ from .models import (
     # Monetization / Growth
     PheralSubscription,
     GenZBadge,
+    MessageReaction,
+    PheralStar,
     AIUsage,
     AICreditBalance,
     SponsoredPost,
@@ -1418,3 +1420,33 @@ class WaitlistEntryAdmin(admin.ModelAdmin):
         for e in queryset:
             writer.writerow([_csv_safe(e.contact), e.kind, _csv_safe(e.source), e.invited, e.created_at.isoformat()])
         return response
+ 
+
+# ============================================================
+# STAR AND REACTIONS
+# ============================================================
+
+@admin.register(PheralStar)
+class PheralStarAdmin(admin.ModelAdmin):
+    list_display = ("user", "started_at", "expires_at", "granted_free")
+    search_fields = ("user__username", "user__phone_number")
+    raw_id_fields = ("user", "last_transaction")
+    actions = ["grant_30_days"]
+
+    @admin.action(description="Add 30 free days of Star")
+    def grant_30_days(self, request, queryset):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .star_core import forget_star_cache
+        for star in queryset:
+            star.expires_at = max(star.expires_at, timezone.now()) + timedelta(days=30)
+            star.granted_free = True
+            star.save(update_fields=["expires_at", "granted_free", "updated_at"])
+        forget_star_cache()
+        self.message_user(request, f"Added 30 days to {queryset.count()} Star member(s).")
+
+
+@admin.register(MessageReaction)
+class MessageReactionAdmin(admin.ModelAdmin):
+    list_display = ("message", "user", "emoji", "created_at")
+    raw_id_fields = ("message", "user")

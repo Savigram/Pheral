@@ -4,7 +4,7 @@ from django.contrib import admin
 from django.http import HttpResponse
 from django.urls import include, path
 
-from pheral import api_more, views
+from pheral import api_more, features, views
 
 
 def healthz(request):
@@ -23,6 +23,7 @@ urlpatterns = [
     path("api/v1/", include("pheral.api")),
     path("api/v1/", include("pheral.api_more")),
     path("api/v1/", include("pheral.pin")),
+    path("api/v1/", include("pheral.features")),
 
     path("manifest.json", views.pwa_manifest, name="pwa_manifest"),
     path("service-worker.js", views.service_worker, name="service_worker"),
