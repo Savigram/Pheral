@@ -961,6 +961,107 @@ class SendAbroadQuoteView(Base):
                          "fee_percent": str(pct), "expires_in": ttl})
 
 
+_REGIONS_BY_CURRENCY = {}
+
+
+def _regions_by_currency():
+    """{currency code: [country codes whose main currency it is]}, built once from Babel."""
+    if not _REGIONS_BY_CURRENCY:
+        from babel import Locale
+        from babel.numbers import get_territory_currencies
+        for region in Locale("en").territories:
+            if len(region) != 2 or not region.isalpha():
+                continue
+            try:
+                codes = get_territory_currencies(region)
+            except Exception:
+                continue
+            if codes:
+                _REGIONS_BY_CURRENCY.setdefault(codes[0], []).append(region)
+    return _REGIONS_BY_CURRENCY
+
+
+def _flag(region):
+    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in region.upper())
+
+
+class AbroadCountriesView(Base):
+    """Where the caller can send money: every active currency with a usable rate, priced the way a quote is."""
+
+    def get(self, request):
+        from babel import Locale
+        source = core.get_default_currency(request.user)
+        if not source:
+            return err("unavailable", "Sending abroad isn't available right now.", 503)
+        cache_key = f"abroad_countries:{source.code}"
+        cached = cache.get(cache_key)
+        if cached:
+            return Response(cached)
+        core.refresh_rates()
+        names = Locale("en").territories
+        margin = core.get_fx_margin_rate()
+        probe = Decimal("1000000")
+        by_currency = _regions_by_currency()
+        results = []
+        for cur in Currency.objects.filter(is_active=True).exclude(pk=source.pk):
+            try:
+                if core.rates_are_stale(source, cur):
+                    continue
+                got = core.convert_amount(probe, source, cur)
+            except Exception:
+                continue
+            if not got or got <= 0:
+                continue
+            receive = got * (Decimal("1") - margin)
+            if receive <= 0:
+                continue
+            rate = probe / receive
+            regions = by_currency.get(cur.code, [])
+            if len(regions) == 1:
+                region = regions[0]
+                name, flag = names.get(region, cur.name), _flag(region)
+            else:
+                region, name, flag = "", cur.name, ""
+            results.append({"code": cur.code, "symbol": cur.symbol, "name": name, "region": region,
+                            "flag": flag, "rate": f"{rate:.4f}" if rate < 100 else f"{rate:.2f}"})
+        results.sort(key=lambda r: r["name"])
+        data = {"source": {"code": source.code, "symbol": source.symbol}, "results": results}
+        cache.set(cache_key, data, 600)
+        return Response(data)
+
+
+class AbroadPeopleView(Base):
+    """Pheral users who receive in one currency. The caller's contacts come first."""
+
+    def get(self, request):
+        from phonenumbers import country_code_for_region
+        code = str(request.query_params.get("code", "")).upper()
+        q = str(request.query_params.get("q", "")).strip().lstrip("@").lower()
+        target = Currency.objects.filter(code=code, is_active=True).first()
+        regions = _regions_by_currency().get(code, [])
+        if not target or not regions:
+            return Response({"results": []})
+        prefixes = {f"+{country_code_for_region(r)}" for r in regions if country_code_for_region(r)}
+        phone_q = Q()
+        for pre in prefixes:
+            phone_q |= Q(phone_number__startswith=pre)
+        contact_ids = set(Contact.objects.filter(owner=request.user).values_list("contact_user_id", flat=True))
+        users = User.objects.filter(phone_q, is_active=True).exclude(pk=request.user.pk).exclude(pk__in=blocked_ids(request.user))
+        if q:
+            users = users.filter(Q(username__icontains=q) | Q(first_name__icontains=q) | Q(last_name__icontains=q))
+        users = list(users.order_by("username")[:200])
+        users.sort(key=lambda u: (u.pk not in contact_ids, u.username))
+        out = []
+        for u in users:
+            cur = core.get_default_currency(u)
+            if not cur or cur.pk != target.pk:
+                continue
+            out.append({**user_brief(u), "contact": u.pk in contact_ids})
+            if len(out) >= 60:
+                break
+        return Response({"results": out})
+
+
 class SendAbroadView(Base):
     throttle_classes = [MoneyThrottle]
 
@@ -1625,6 +1726,8 @@ urlpatterns = [
     path("send/user/", SendToUserView.as_view()),
     path("send/abroad/quote/", SendAbroadQuoteView.as_view()),
     path("send/abroad/", SendAbroadView.as_view()),
+    path("abroad/countries/", AbroadCountriesView.as_view()),
+    path("abroad/people/", AbroadPeopleView.as_view()),
     path("bills/networks/", BillNetworksView.as_view()),
     path("bills/data-plans/", DataPlansView.as_view()),
     path("bills/airtime/", BuyAirtimeView.as_view()),
