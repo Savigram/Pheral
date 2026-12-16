@@ -511,6 +511,9 @@ class NetworkProviderAdmin(admin.ModelAdmin):
     list_display = (
         "name",
         "code",
+        "flutterwave_airtime_biller_code",
+        "flutterwave_airtime_item_code",
+        "flutterwave_data_biller_code",
         "is_active",
     )
 
@@ -524,6 +527,48 @@ class NetworkProviderAdmin(admin.ModelAdmin):
     )
 
     ordering = ("name",)
+    actions = ["fill_flutterwave_codes"]
+
+    @admin.action(description="Fill Flutterwave airtime and data codes for the selected networks")
+    def fill_flutterwave_codes(self, request, queryset):
+        """Looks each network up in Flutterwave's bill list and saves its biller and item codes."""
+        import requests
+        from django.contrib import messages as dj_messages
+        from . import views as core
+
+        def fetch(params):
+            r = requests.get(f"{core.FLW_API}/bill-categories", params={"country": "NG", **params},
+                             headers=core._flw_headers(), proxies=core.flw_proxies(), timeout=25)
+            data = r.json()
+            return data.get("data") or [] if data.get("status") == "success" else None
+
+        airtime, data_items = fetch({"airtime": 1}), fetch({"data_bundle": 1})
+        if airtime is None and data_items is None:
+            self.message_user(request, "Flutterwave did not answer. Check the secret key and that this server's IP is allowed.", dj_messages.ERROR)
+            return
+        keys = {"mtn": ["mtn"], "glo": ["glo"], "airtel": ["airtel"], "9mobile": ["9mobile", "etisalat"]}
+        for net in queryset:
+            words = keys.get(net.code, [net.name.lower()])
+
+            def match(items, avoid_data):
+                for it in items or []:
+                    text = f"{it.get('biller_name', '')} {it.get('name', '')}".lower()
+                    if any(w in text for w in words) and not (avoid_data and "data" in text):
+                        return it
+                return None
+
+            a, d = match(airtime, True), match(data_items, False)
+            found = []
+            if a and a.get("biller_code") and a.get("item_code"):
+                net.flutterwave_airtime_biller_code = str(a["biller_code"])
+                net.flutterwave_airtime_item_code = str(a["item_code"])
+                found.append("airtime")
+            if d and d.get("biller_code"):
+                net.flutterwave_data_biller_code = str(d["biller_code"])
+                found.append("data")
+            net.save()
+            level = dj_messages.SUCCESS if found else dj_messages.WARNING
+            self.message_user(request, f"{net.name}: " + (", ".join(found) + " codes saved" if found else "nothing found"), level)
 
 
 # ============================================================
