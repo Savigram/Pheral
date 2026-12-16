@@ -101,7 +101,10 @@ def serialize_message(message):
     if message.attachment:
         try:
             attachment_url = message.attachment.url
-            file_name = os.path.basename(str(message.attachment.name or "")) or "Document"
+            # CloudinaryResource has no .name: a file message carries its name in content, else use the public id.
+            file_name = (message.content or "").strip() if message.message_type == "file" else ""
+            if not file_name:
+                file_name = os.path.basename(str(getattr(message.attachment, "public_id", "") or "")) or "Document"
         except Exception:
             logger.exception("Could not resolve attachment url for message %s", message.pk)
 
