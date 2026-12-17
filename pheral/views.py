@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import re
 import secrets
 import uuid
@@ -105,13 +106,29 @@ PRESENCE_ONLINE_WINDOW = timedelta(seconds=150)
 # LIVE CHAT PUSH
 # ============================================================
 
+def run_in_background(fn, *args):
+    """
+    Runs slow follow-up work (socket broadcast, Firebase push) after the response is already on its way,
+    so the sender's phone gets its answer straight away. Errors are logged, never raised to the sender.
+    """
+    def runner():
+        try:
+            fn(*args)
+        except Exception:
+            logging.getLogger(__name__).exception("background task %s failed", getattr(fn, "__name__", "?"))
+        finally:
+            from django.db import connection
+            connection.close()
+    threading.Thread(target=runner, daemon=True).start()
+
+
 def push_message(message):
     """
     Broadcast a saved Message to everyone with that chat open. Deferred with
     on_commit so a client never receives a message whose row isn't visible yet,
     or one from a payment that later rolled back. Outside a transaction it runs now.
     """
-    transaction.on_commit(lambda: broadcast_message(message))
+    transaction.on_commit(lambda: run_in_background(broadcast_message, message))
 
 
 # ============================================================
