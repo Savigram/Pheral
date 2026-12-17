@@ -1680,7 +1680,7 @@ def push_chat_message(sender, instance, created, **kwargs):
                                   {"kind": "chat", "conv": message.conversation_id, "group": "1" if group else "0",
                                    "who": who, "text": preview})
 
-    transaction.on_commit(go)
+    transaction.on_commit(lambda: core.run_in_background(go))
 
 
 # ============================================================
