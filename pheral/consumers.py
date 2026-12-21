@@ -262,6 +262,27 @@ def notify_inbox_read(conversation_id, reader_id, message_id):
         logger.exception("notify_inbox_read failed")
 
 
+def notify_inbox_delivered(conversation_id, receiver_id):
+    """Tell the other people's app sockets that receiver_id's phone now has their messages. Sync-only."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        ids = list(
+            ConversationParticipant.objects.filter(conversation_id=conversation_id)
+            .exclude(user_id=receiver_id).values_list("user_id", flat=True)[: LIVE_SMALL_CHAT_LIMIT + 1]
+        )
+        if len(ids) > LIVE_SMALL_CHAT_LIMIT:
+            return
+        for user_id in ids:
+            async_to_sync(layer.group_send)(
+                inbox_group(user_id),
+                {"type": "inbox_delivered_event", "conversation_id": conversation_id, "receiver_id": receiver_id},
+            )
+    except Exception:
+        logger.exception("notify_inbox_delivered failed")
+
+
 # ----------------------------------------------------------------
 # Consumer
 # ----------------------------------------------------------------
@@ -779,6 +800,13 @@ class InboxConsumer(AsyncWebsocketConsumer):
             "conversation_id": event["conversation_id"],
             "seconds": event["seconds"],
             "by_user_id": event["by_user_id"],
+        }))
+
+    async def inbox_delivered_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "delivered",
+            "conversation_id": event["conversation_id"],
+            "receiver_id": event["receiver_id"],
         }))
 
     async def inbox_read_event(self, event):

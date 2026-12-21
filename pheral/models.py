@@ -369,6 +369,7 @@ class ConversationParticipant(models.Model):
     is_pinned = models.BooleanField(default=False)
     joined_at = models.DateTimeField(auto_now_add=True)
     last_read_at = models.DateTimeField(null=True, blank=True)
+    last_delivered_at = models.DateTimeField(null=True, blank=True)   # their phone has received everything up to here (grey double tick)
     cleared_at = models.DateTimeField(null=True, blank=True)     # "Clear chat": hide everything before this
 
     class Meta:
