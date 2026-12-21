@@ -1283,6 +1283,45 @@ class ResolveBankView(Base):
         return err("unresolved", error) if error else Response({"account_name": name})
 
 
+class DetectBankView(Base):
+    """Type an account number, get the bank(s) back with the account name.
+
+    Flutterwave only resolves a name when the bank is known, so we try the most used
+    banks in parallel and return those that answer. Names still come only from
+    Flutterwave via core._flw_resolve_account. Results are cached briefly."""
+    throttle_classes = [MoneyThrottle]
+    POPULAR = ("access bank", "guaranty trust", "gtbank", "zenith", "first bank", "united bank for africa", "uba", "opay",
+               "paycom", "palmpay", "kuda", "moniepoint", "wema", "sterling", "fidelity", "union bank", "stanbic",
+               "fcmb", "first city monument", "polaris", "ecobank", "keystone", "unity bank", "providus", "titan")
+
+    def get(self, request):
+        number = request.query_params.get("account_number", "").strip()
+        if len(number) != 10 or not number.isdigit():
+            return err("invalid", "Enter a valid 10-digit account number.")
+        key = f"bank_detect:{number}"
+        cached = cache.get(key)
+        if cached is not None:
+            return Response({"results": cached})
+        if not settings.FLW_SECRET_KEY:
+            return err("unavailable", "Bank verification is not configured yet.", 503)
+        banks = []
+        for b in core.get_nigerian_banks():
+            name = (b.get("name") or "").lower()
+            if b.get("code") and any(p in name for p in self.POPULAR):
+                banks.append(b)
+        banks = banks[:30]
+
+        def check(b):
+            name, error = core._flw_resolve_account(number, str(b.get("code")))
+            return {"bank_code": b.get("code"), "bank_name": b.get("name"), "account_name": name} if name else None
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            found = [r for r in pool.map(check, banks) if r]
+        cache.set(key, found, 600)
+        return Response({"results": found})
+
+
 class SendToBankView(Base):
     throttle_classes = [MoneyThrottle]
 
@@ -1738,6 +1777,7 @@ urlpatterns = [
     path("banks/", BanksView.as_view()),
     path("banks/saved/", SavedBankAccountsView.as_view()),
     path("banks/resolve/", ResolveBankView.as_view()),
+    path("banks/detect/", DetectBankView.as_view()),
     path("topup/link/", TopUpLinkView.as_view()),
     path("topup/verify/", TopUpVerifyView.as_view()),
     path("payments/done/", payment_done),
