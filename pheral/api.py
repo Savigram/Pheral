@@ -25,7 +25,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, DateTimeField, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value
+from django.db.models import Count, DateTimeField, Exists, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.db.models.signals import post_save
 from django.dispatch import receiver
@@ -43,7 +43,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from . import views as core
-from .consumers import (broadcast_disappear, broadcast_job_event, broadcast_read, notify_user, serialize_job,
+from .consumers import (LIVE_SMALL_CHAT_LIMIT, broadcast_disappear, broadcast_job_event, broadcast_read, notify_inbox_delivered, notify_user, serialize_job,
                         serialize_message)
 from .guards import (blocked_between, blocked_ids, blocked_response, check_daily_limit, check_monthly_bank_limit,
                      check_pocket_room, pocket_summary)
@@ -435,6 +435,18 @@ def message_json(message, user):
     return data
 
 
+def _tick_state(m, peers, u):
+    """Delivered / read flags for the chat list, for my own last message (small chats only)."""
+    if m.sender_id != u.pk:
+        return {}
+    others = [x for x in peers if x.user_id != u.pk]
+    if not others or len(others) > LIVE_SMALL_CHAT_LIMIT:
+        return {"delivered": False, "read": False}
+    read = all(x.last_read_at and x.last_read_at >= m.created_at for x in others)
+    delivered = read or all(x.last_delivered_at and x.last_delivered_at >= m.created_at for x in others)
+    return {"delivered": delivered, "read": read}
+
+
 class ConversationsView(Base):
     def get(self, request):
         u = request.user
@@ -480,7 +492,7 @@ class ConversationsView(Base):
                 "other_star": bool(other and other.pk in stars),
                 "disappear_seconds": c.disappear_seconds,
                 "last_message": ({"type": m.message_type, "content": m.content, "mine": m.sender_id == u.pk,
-                                  "at": m.created_at.isoformat()} if m else None),
+                                  "at": m.created_at.isoformat(), **_tick_state(m, c.peers, u)} if m else None),
                 "unread": p.unread, "pinned": p.is_pinned, "muted": p.is_muted, "archived": p.is_archived,
                 "sort_at": (m.created_at if m else c.created_at),
             })
@@ -610,6 +622,10 @@ class MessagesView(Base):
             MessageRead.objects.filter(message__in=[m.pk for m in page], message__sender=request.user)
             .exclude(user=request.user).values_list("message_id", flat=True)
         )
+        others = list(ConversationParticipant.objects.filter(conversation=conv).exclude(user=request.user)
+                      .values_list("last_delivered_at", "last_read_at")[:LIVE_SMALL_CHAT_LIMIT + 1])
+        if len(others) > LIVE_SMALL_CHAT_LIMIT:
+            others = []                                             # big groups stay quiet
         results = []
         for m in page:
             if m.is_deleted:        # a tombstone, so the other phone can remove it too
@@ -619,6 +635,8 @@ class MessagesView(Base):
                 continue
             item = message_json(m, request.user)
             item["read"] = m.pk in read_by_others
+            item["delivered"] = bool(others) and all(
+                (d and d >= m.created_at) or (r and r >= m.created_at) for d, r in others)
             results.append(item)
         return Response({"results": results, "has_more": len(page) == limit})
 
@@ -690,6 +708,22 @@ class MessageDetailView(Base):
         m.is_deleted = True
         m.content = ""
         m.save(update_fields=["is_deleted", "content"])
+        return Response(status=204)
+
+
+class DeliveredView(Base):
+    """The phone says: I have received everything addressed to me so far (grey double tick for the senders)."""
+    def post(self, request):
+        u = request.user
+        newer = (Message.objects.filter(conversation=OuterRef("conversation_id"),
+                                        created_at__gt=Coalesce(OuterRef("last_delivered_at"), EPOCH))
+                 .exclude(sender=OuterRef("user")).exclude(message_type="system"))
+        changed = list(ConversationParticipant.objects.filter(user=u, conversation__is_active=True)
+                       .filter(Exists(newer)).values_list("conversation_id", flat=True))
+        if changed:
+            ConversationParticipant.objects.filter(user=u, conversation_id__in=changed).update(last_delivered_at=timezone.now())
+            for cid in changed:
+                notify_inbox_delivered(cid, u.pk)
         return Response(status=204)
 
 
@@ -1707,6 +1741,7 @@ urlpatterns = [
     path("conversations/start/", StartChatView.as_view()),
     path("conversations/<int:pk>/", ConversationDetailView.as_view()),
     path("conversations/<int:pk>/messages/", MessagesView.as_view()),
+    path("conversations/delivered/", DeliveredView.as_view()),
     path("conversations/<int:pk>/read/", ReadView.as_view()),
     path("messages/<int:pk>/", MessageDetailView.as_view()),
 
