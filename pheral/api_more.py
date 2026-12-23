@@ -36,7 +36,7 @@ from .group_ops import GroupError
 from .pin_core import requires_pin
 from .models import (
     BankAccount, Collection, CollectionPayment, Contact, Conversation, ConversationParticipant, Currency, GroupLedger, GroupLedgerEntry,
-    Message, NetworkProvider, Notification, PaymentRequest, PheralTransaction, Receipt, RevenueRecord, Status, StatusView, User, UserPresence, VirtualAccount, VirtualCard,
+    Message, NetworkProvider, Notification, PaymentRequest, PheralTransaction, Receipt, RevenueRecord, SavedPhoneContact, Status, StatusView, User, UserPresence, VirtualAccount, VirtualCard,
     generate_reference,
 )
 
@@ -449,6 +449,33 @@ class ContactsSyncView(Base):
         invite = [{"name": n, "phone": p} for p, n in device.items() if p not in users]
         return Response({"matched": matched, "not_on_pheral": invite, "matched_count": len(matched),
                          "not_on_pheral_count": len(invite), "invalid_count": invalid_count})
+
+
+class SavedPhoneContactsView(Base):
+    """Numbers you saved inside Pheral that are not on Pheral yet. GET lists them, POST {name, phone} saves one,
+    DELETE ?phone= removes one. Only what you save here is stored, never your whole address book."""
+
+    def get(self, request):
+        rows = SavedPhoneContact.objects.filter(owner=request.user).order_by("name")[:2000]
+        return Response({"results": [{"name": r.name, "phone": r.phone_number} for r in rows]})
+
+    def post(self, request):
+        region = core.region_for_user(request.user)
+        phone = core.normalize_phone_number(str(request.data.get("phone", "")), region)
+        name = str(request.data.get("name", "")).strip()[:100]
+        if not phone or not name:
+            return err("invalid", "Enter a name and a valid phone number.")
+        if SavedPhoneContact.objects.filter(owner=request.user).count() >= 2000:
+            return err("too_many", "You have saved too many contacts.")
+        SavedPhoneContact.objects.update_or_create(owner=request.user, phone_number=phone, defaults={"name": name})
+        return Response({"name": name, "phone": phone}, status=201)
+
+    def delete(self, request):
+        region = core.region_for_user(request.user)
+        phone = core.normalize_phone_number(str(request.query_params.get("phone", "")), region)
+        if phone:
+            SavedPhoneContact.objects.filter(owner=request.user, phone_number=phone).delete()
+        return Response(status=204)
 
 
 class PresenceView(Base):
@@ -1511,6 +1538,7 @@ urlpatterns = [
     path("statuses/<int:pk>/reply/", StatusReplyView.as_view()),
     # contacts / presence
     path("contacts/sync/", ContactsSyncView.as_view()),
+    path("contacts/phone/", SavedPhoneContactsView.as_view()),
     path("presence/", PresenceView.as_view()),
     # wallet extras
     path("fx/quote/", FxQuoteView.as_view()),

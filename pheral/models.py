@@ -793,6 +793,20 @@ class AgentActivity(models.Model):
 # CONTACT / DISCOVERY
 # ============================================================
 
+class SavedPhoneContact(models.Model):
+    """A number the user saved inside Pheral that is not on Pheral yet, so it survives a reinstall or a new phone."""
+
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name="saved_phone_contacts")
+    name = models.CharField(max_length=100)
+    phone_number = models.CharField(max_length=30)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["owner", "phone_number"], name="unique_saved_phone_contact"),
+        ]
+
+
 class Contact(models.Model):
 
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name="contacts")
