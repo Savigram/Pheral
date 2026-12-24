@@ -36,7 +36,7 @@ from .group_ops import GroupError
 from .pin_core import requires_pin
 from .models import (
     BankAccount, Collection, CollectionPayment, Contact, Conversation, ConversationParticipant, Currency, GroupLedger, GroupLedgerEntry,
-    Message, NetworkProvider, Notification, PaymentRequest, PheralTransaction, Receipt, RevenueRecord, SavedPhoneContact, Status, StatusView, User, UserPresence, VirtualAccount, VirtualCard,
+    Message, NetworkProvider, Notification, PaymentRequest, PheralTransaction, Receipt, RevenueRecord, SavedPhoneContact, Status, StatusLike, StatusReplyLink, StatusView, User, UserPresence, VirtualAccount, VirtualCard,
     generate_reference,
 )
 
@@ -1050,7 +1050,7 @@ def status_audience(user):
     return ids
 
 
-def status_json(st, seen=False, views=None):
+def status_json(st, seen=False, views=None, liked=False, likes=None):
     try:
         media = st.media.url if st.media else None
     except Exception:
@@ -1059,6 +1059,9 @@ def status_json(st, seen=False, views=None):
             "created_at": st.created_at.isoformat(), "expires_at": st.expires_at.isoformat()}
     if views is not None:
         data["view_count"] = views
+    if likes is not None:
+        data["like_count"] = likes
+    data["liked"] = liked
     return data
 
 
@@ -1084,13 +1087,16 @@ class StatusesView(Base):
         counts = dict(StatusView.objects.filter(status__in=[r for r in rows if r.user_id == request.user.pk])
                       .values("status_id").annotate(c=Count("pk"))
                       .values_list("status_id", "c"))
+        liked = set(StatusLike.objects.filter(user=request.user, status__in=rows).values_list("status_id", flat=True))
+        like_counts = dict(StatusLike.objects.filter(status__in=[r for r in rows if r.user_id == request.user.pk])
+                           .values("status_id").annotate(c=Count("pk")).values_list("status_id", "c"))
         mine, groups = [], {}
         for r in rows:
             if r.user_id == request.user.pk:
-                mine.append(status_json(r, True, counts.get(r.pk, 0)))
+                mine.append(status_json(r, True, counts.get(r.pk, 0), likes=like_counts.get(r.pk, 0)))
             else:
                 groups.setdefault(r.user_id, {"user": user_brief(r.user), "items": []})["items"].append(
-                    status_json(r, r.pk in seen))
+                    status_json(r, r.pk in seen, liked=r.pk in liked))
         others = []
         for g in groups.values():
             g["all_seen"] = all(i["seen"] for i in g["items"])
@@ -1144,7 +1150,38 @@ class StatusViewersView(Base):
     def get(self, request, pk):
         st = get_object_or_404(Status, pk=pk, user=request.user, is_active=True)
         views = StatusView.objects.filter(status=st).select_related("viewer").order_by("-viewed_at")[:200]
-        return Response({"results": [{**user_brief(v.viewer), "viewed_at": v.viewed_at.isoformat()} for v in views]})
+        liked = set(StatusLike.objects.filter(status=st).values_list("user_id", flat=True))
+        replied = set(StatusReplyLink.objects.filter(status=st).values_list("message__sender_id", flat=True))
+        return Response({"results": [{**user_brief(v.viewer), "viewed_at": v.viewed_at.isoformat(),
+                                      "liked": v.viewer_id in liked, "replied": v.viewer_id in replied} for v in views]})
+
+
+class StatusLikeView(Base):
+    """POST toggles my heart on a status (or pass {"liked": true/false}). The author gets one notification per person per status."""
+    throttle_classes = [SyncThrottle]
+
+    def post(self, request, pk):
+        st = visible_status_or_404(request.user, pk)
+        if st.user_id == request.user.pk:
+            return err("self", "You can't like your own status.")
+        want = request.data.get("liked")
+        exists = StatusLike.objects.filter(status=st, user=request.user).exists()
+        if want is None:
+            want = not exists
+        want = want in (True, "true", "True", "1", 1)
+        if want and not exists:
+            _, created = StatusLike.objects.get_or_create(status=st, user=request.user)
+            StatusView.objects.get_or_create(status=st, viewer=request.user)
+            tag = f"statuslike:{st.pk}:{request.user.pk}"
+            # One heads-up per person per status, even if they like and unlike again.
+            if created and not Notification.objects.filter(user=st.user, link=tag).exists():
+                who = request.user.first_name or request.user.username
+                what = (st.text[:60] or ("📷 Photo" if st.status_type == "image" else "🎥 Video" if st.status_type == "video" else "your status"))
+                Notification.objects.create(user=st.user, notification_type=Notification.NotificationType.STATUS,
+                                            title=f"❤️ {who} liked your status", body=what, link=tag)
+        elif not want and exists:
+            StatusLike.objects.filter(status=st, user=request.user).delete()
+        return Response({"liked": want, "like_count": StatusLike.objects.filter(status=st).count()})
 
 
 class StatusReplyView(Base):
@@ -1160,7 +1197,20 @@ class StatusReplyView(Base):
             return invalid({"text": "Write something to send."})
         conversation = core.get_or_create_direct_conversation(request.user, st.user)
         message = Message.objects.create(conversation=conversation, sender=request.user,
-                                         message_type=Message.MessageType.TEXT, content=f"↩ Status: {text}")
+                                         message_type=Message.MessageType.TEXT, content=text)
+        try:
+            media_url = st.media.url if st.media else ""
+        except Exception:
+            media_url = ""
+        if st.status_type == Status.StatusType.IMAGE:
+            preview, thumb = (st.text[:100] or "📷 Photo"), media_url
+        elif st.status_type == Status.StatusType.VIDEO:
+            preview, thumb = (st.text[:100] or "🎥 Video"), ""
+        else:
+            preview, thumb = st.text[:100], ""
+        StatusReplyLink.objects.create(message=message, status=st, owner=st.user, kind=st.status_type,
+                                       preview=preview, thumb=thumb[:500])
+        StatusView.objects.get_or_create(status=st, viewer=request.user)
         Conversation.objects.filter(pk=conversation.pk).update(updated_at=timezone.now())
         core.push_message(message)
         return Response({"conversation_id": conversation.pk, "message": message_json(message, request.user)}, status=201)
@@ -1536,6 +1586,7 @@ urlpatterns = [
     path("statuses/<int:pk>/seen/", StatusSeenView.as_view()),
     path("statuses/<int:pk>/viewers/", StatusViewersView.as_view()),
     path("statuses/<int:pk>/reply/", StatusReplyView.as_view()),
+    path("statuses/<int:pk>/like/", StatusLikeView.as_view()),
     # contacts / presence
     path("contacts/sync/", ContactsSyncView.as_view()),
     path("contacts/phone/", SavedPhoneContactsView.as_view()),

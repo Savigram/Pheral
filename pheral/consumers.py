@@ -89,6 +89,15 @@ def reaction_summary(message):
     return [{"emoji": e, "count": len(ids), "user_ids": ids} for e, ids in grouped.items()]
 
 
+def _status_reply(message):
+    """The status this message answers (a small snapshot), or None."""
+    link = getattr(message, "status_link", None)
+    if link is None:
+        return None
+    return {"id": link.status_id or 0, "owner_id": link.owner_id, "kind": link.kind,
+            "preview": link.preview, "thumb": link.thumb}
+
+
 def serialize_message(message):
     """
     The ONE place a Message becomes the JSON the browser expects.
@@ -146,6 +155,7 @@ def serialize_message(message):
         "reactions": reaction_summary(message),
         "expires_iso": message.expires_at.isoformat() if message.expires_at else None,
         "sender_star": message.sender_id in star_user_ids() if message.sender_id else False,
+        "status_reply": _status_reply(message),
     }
 
 
