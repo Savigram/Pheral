@@ -1157,7 +1157,7 @@ class StatusViewersView(Base):
 
 
 class StatusLikeView(Base):
-    """POST toggles my heart on a status (or pass {"liked": true/false}). Quiet: the author sees it in the views sheet."""
+    """POST toggles my heart on a status (or pass {"liked": true/false}). The author gets one notification per person per status."""
     throttle_classes = [SyncThrottle]
 
     def post(self, request, pk):
@@ -1170,8 +1170,15 @@ class StatusLikeView(Base):
             want = not exists
         want = want in (True, "true", "True", "1", 1)
         if want and not exists:
-            StatusLike.objects.get_or_create(status=st, user=request.user)
+            _, created = StatusLike.objects.get_or_create(status=st, user=request.user)
             StatusView.objects.get_or_create(status=st, viewer=request.user)
+            tag = f"statuslike:{st.pk}:{request.user.pk}"
+            # One heads-up per person per status, even if they like and unlike again.
+            if created and not Notification.objects.filter(user=st.user, link=tag).exists():
+                who = request.user.first_name or request.user.username
+                what = (st.text[:60] or ("📷 Photo" if st.status_type == "image" else "🎥 Video" if st.status_type == "video" else "your status"))
+                Notification.objects.create(user=st.user, notification_type=Notification.NotificationType.STATUS,
+                                            title=f"❤️ {who} liked your status", body=what, link=tag)
         elif not want and exists:
             StatusLike.objects.filter(status=st, user=request.user).delete()
         return Response({"liked": want, "like_count": StatusLike.objects.filter(status=st).count()})
