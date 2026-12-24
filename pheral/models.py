@@ -579,6 +579,31 @@ class StatusView(models.Model):
         return f"{self.viewer.username} viewed {self.status.user.username}'s status"
 
 
+class StatusLike(models.Model):
+    """A heart on someone's status. One per person per status."""
+
+    status = models.ForeignKey(Status, on_delete=models.CASCADE, related_name="likes")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="status_likes")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["status", "user"], name="unique_status_like"),
+        ]
+        ordering = ["-created_at"]
+
+
+class StatusReplyLink(models.Model):
+    """Ties a chat message to the status it answers. Keeps a small snapshot so the quote still shows after the status expires."""
+
+    message = models.OneToOneField("Message", on_delete=models.CASCADE, related_name="status_link")
+    status = models.ForeignKey(Status, on_delete=models.SET_NULL, null=True, blank=True, related_name="reply_links")
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
+    kind = models.CharField(max_length=10, default="text")
+    preview = models.CharField(max_length=140, blank=True)
+    thumb = models.CharField(max_length=500, blank=True)
+
+
 # ============================================================
 # POST / FEED
 # ============================================================

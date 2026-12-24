@@ -604,7 +604,7 @@ class MessagesView(Base):
         purge_expired_messages()
         limit = min(qint(request, "limit") or 40, 100)
         qs = (Message.objects.filter(conversation=conv)
-              .select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency")
+              .select_related("sender", "reply_to", "reply_to__sender", "receipt", "transaction", "transaction__currency", "status_link")
               .prefetch_related("reactions"))
         if part.cleared_at:
             qs = qs.filter(created_at__gt=part.cleared_at)
