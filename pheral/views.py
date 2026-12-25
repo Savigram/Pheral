@@ -3687,6 +3687,10 @@ def flutterwave_webhook(request):
         if event == "transfer.completed":
             settle_withdrawal(data.get("reference"), data.get("status"), data.get("id"))
 
+        elif event == "charge.completed" and str(data.get("tx_ref") or "").startswith("AD"):
+            from .ads import handle_flutterwave_charge
+            handle_flutterwave_charge(data)
+
         elif event == "charge.completed":
             txn = PheralTransaction.objects.filter(
                 reference=data.get("tx_ref"),
