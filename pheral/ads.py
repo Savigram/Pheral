@@ -3,7 +3,8 @@ Ads: creators, brands and small businesses post an ad, we review it, they pay th
 (hosted payment link), and the ad is shown as a "Sponsored" card in the Updates tab until it has had
 the views they paid for. Pheral is a messaging app: ads never appear inside chats.
 
-Flow: review -> (staff approve) approved -> (payment confirmed) live -> finished.  Rejected ads are never charged.
+Flow: unpaid -> (payment confirmed) review -> (staff approve) live -> finished.
+A rejected ad is refunded through Flutterwave (see refund_ad).
 """
 import logging
 import re
@@ -56,7 +57,7 @@ def ad_json(ad, owner=False):
         data.update({
             "status": ad.status, "reject_reason": ad.reject_reason, "plan_views": ad.plan_views,
             "amount": str(ad.amount), "views": ad.views_served, "clicks": ad.clicks,
-            "created_at": ad.created_at.isoformat(),
+            "created_at": ad.created_at.isoformat(), "refunded": bool(ad.refunded_at),
         })
     return data
 
@@ -89,7 +90,7 @@ class AdPlansView(Base):
 
 
 class AdsView(Base):
-    """GET: my ads. POST: submit an ad for review (free until it is approved)."""
+    """GET: my ads. POST: create an ad (unpaid until the Flutterwave payment is confirmed, then it goes to review)."""
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request):
@@ -128,16 +129,16 @@ class AdsView(Base):
                 problems["media"] = f"Keep the photo under {AD_MAX_IMAGE_MB}MB."
         if problems:
             return invalid(problems)
-        open_count = Ad.objects.filter(user=request.user, status__in=[Ad.AdStatus.REVIEW, Ad.AdStatus.APPROVED]).count()
+        open_count = Ad.objects.filter(user=request.user, status=Ad.AdStatus.UNPAID).count()
         if open_count >= AD_MAX_OPEN:
-            return err("too_many", "You already have several ads waiting. Finish or wait for those first.", 429)
+            return err("too_many", "You have several ads waiting for payment. Pay or finish those first.", 429)
         ad = Ad.objects.create(user=request.user, business_name=business, text=text, media=media,
                                cta_kind=kind, cta_value=value, plan_views=views, amount=price)
         return Response(ad_json(ad, owner=True), status=201)
 
 
 class AdPayView(Base):
-    """An approved ad: get a Flutterwave payment link to open in the in-app browser."""
+    """An unpaid ad: get a Flutterwave payment link to open in the in-app browser."""
     throttle_classes = [MoneyThrottle]
 
     def post(self, request, pk):
@@ -145,7 +146,7 @@ class AdPayView(Base):
         ad = Ad.objects.filter(pk=pk, user=request.user).first()
         if not ad:
             return err("not_found", "Ad not found.", 404)
-        if ad.status != Ad.AdStatus.APPROVED:
+        if ad.status != Ad.AdStatus.UNPAID:
             return err("not_payable", "This ad is not waiting for payment.")
         if not settings.FLW_SECRET_KEY:
             return err("unavailable", "Payments are not configured yet.", 503)
@@ -183,27 +184,25 @@ def go_live_if_paid(ad_id, flw_id):
         ad = Ad.objects.select_for_update().select_related("user").filter(pk=ad_id).first()
         if not ad:
             return False
-        if ad.status == Ad.AdStatus.LIVE or ad.flw_tx_id == str(flw_id):
+        if ad.flw_tx_id == str(flw_id):
             return True
+        if ad.status in (Ad.AdStatus.REVIEW, Ad.AdStatus.LIVE, Ad.AdStatus.FINISHED):
+            logger.warning("Ad %s was paid twice (flw %s): refund the extra payment by hand", ad.pk, flw_id)
+            return False
         ok = (
             v.get("status") == "successful" and v.get("currency") == "NGN" and paid >= ad.amount
             and str(v.get("tx_ref", "")).startswith(f"AD{ad.pk}-")
         )
-        if not ok or ad.status != Ad.AdStatus.APPROVED:
+        if not ok or ad.status != Ad.AdStatus.UNPAID:
             if ok:
                 logger.warning("Ad %s paid (flw %s) but status is %s: needs a manual look", ad.pk, flw_id, ad.status)
             return False
-        ad.status = Ad.AdStatus.LIVE
+        ad.status = Ad.AdStatus.REVIEW
         ad.flw_tx_id = str(flw_id)
         ad.paid_at = timezone.now()
         ad.save(update_fields=["status", "flw_tx_id", "paid_at"])
-        ngn = Currency.objects.filter(code__iexact="NGN").first()
-        if ngn:
-            RevenueRecord.objects.create(user=ad.user, revenue_type=RevenueRecord.RevenueType.SPONSORED_POST,
-                                         amount=ad.amount, currency=ngn, description=f"Ad {ad.pk}: {ad.plan_views:,} views",
-                                         metadata={"ad": ad.pk, "flw_tx_id": str(flw_id)})
         Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
-                                    title="Your ad is live", body=f"{ad.business_name} is now showing in Updates.", link="ads")
+                                    title="Payment received", body=f"{ad.business_name} is now being reviewed.", link="ads")
     return True
 
 
@@ -216,7 +215,7 @@ class AdVerifyView(Base):
         ad = Ad.objects.filter(pk=pk, user=request.user).first()
         if not ad:
             return err("not_found", "Ad not found.", 404)
-        if ad.status == Ad.AdStatus.APPROVED and ad.tx_ref:
+        if ad.status == Ad.AdStatus.UNPAID and ad.tx_ref:
             try:
                 r = requests.get(f"{core.FLW_API}/transactions/verify_by_reference", headers=core._flw_headers(),
                                  params={"tx_ref": ad.tx_ref}, timeout=15).json()
@@ -279,6 +278,65 @@ class AdClickedView(Base):
         from rest_framework.response import Response
         Ad.objects.filter(pk=pk, status=Ad.AdStatus.LIVE).exclude(user=request.user).update(clicks=F("clicks") + 1)
         return Response({"ok": True})
+
+
+def refund_ad(ad):
+    """Gives the money back through Flutterwave. Returns (ok, note). Never raises."""
+    if not ad.flw_tx_id:
+        return False, "no payment to refund"
+    try:
+        body = requests.post(f"{core.FLW_API}/transactions/{ad.flw_tx_id}/refund", headers=core._flw_headers(),
+                             json={"amount": float(ad.amount)}, timeout=20).json()
+    except (requests.RequestException, ValueError):
+        logger.exception("Ad %s refund request failed", ad.pk)
+        return False, "refund request failed: do it in the Flutterwave dashboard"
+    if body.get("status") == "success":
+        return True, ""
+    logger.warning("Ad %s refund refused: %s", ad.pk, body)
+    return False, ("refund refused: " + str(body.get("message", ""))[:120]).strip()
+
+
+def approve_ad(ad):
+    """Staff approve a paid ad: it goes live and the payment is counted as revenue."""
+    with transaction.atomic():
+        ad = Ad.objects.select_for_update().select_related("user").get(pk=ad.pk)
+        if ad.status != Ad.AdStatus.REVIEW:
+            return False
+        ad.status = Ad.AdStatus.LIVE
+        ad.approved_at = timezone.now()
+        ad.reject_reason = ""
+        ad.save(update_fields=["status", "approved_at", "reject_reason"])
+        ngn = Currency.objects.filter(code__iexact="NGN").first()
+        if ngn:
+            RevenueRecord.objects.create(user=ad.user, revenue_type=RevenueRecord.RevenueType.SPONSORED_POST,
+                                         amount=ad.amount, currency=ngn, description=f"Ad {ad.pk}: {ad.plan_views:,} views",
+                                         metadata={"ad": ad.pk, "flw_tx_id": ad.flw_tx_id})
+        Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
+                                    title="Your ad is live", body=f"{ad.business_name} is now showing in Updates.", link="ads")
+    return True
+
+
+def reject_ad(ad):
+    """Staff reject an ad. A paid ad is refunded. Returns (rejected, refund_ok, note)."""
+    with transaction.atomic():
+        ad = Ad.objects.select_for_update().select_related("user").get(pk=ad.pk)
+        if ad.status not in (Ad.AdStatus.REVIEW, Ad.AdStatus.UNPAID) or ad.refunded_at:
+            return False, True, ""
+        was_paid = ad.status == Ad.AdStatus.REVIEW
+        ok, note = True, ""
+        if was_paid:
+            ok, note = refund_ad(ad)
+            if ok:
+                ad.refunded_at = timezone.now()
+            else:
+                ad.refund_note = ("REFUND NEEDED: " + note)[:200]
+        ad.status = Ad.AdStatus.REJECTED
+        ad.reject_reason = ad.reject_reason or "This ad doesn't fit our rules."
+        ad.save(update_fields=["status", "reject_reason", "refunded_at", "refund_note"])
+        body = ad.reject_reason + (f" Your {ad.amount:,.0f} naira is being refunded." if was_paid else "")
+        Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
+                                    title="Your ad wasn't approved", body=body, link="ads")
+    return True, ok, note
 
 
 urlpatterns = [

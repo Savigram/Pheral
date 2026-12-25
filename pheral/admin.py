@@ -1505,39 +1505,28 @@ from .models import Ad as _Ad  # noqa: E402
 
 @admin.register(_Ad)
 class AdAdmin(admin.ModelAdmin):
-    list_display = ("id", "business_name", "user", "status", "plan_views", "amount", "views_served", "clicks", "created_at")
+    list_display = ("id", "business_name", "user", "status", "plan_views", "amount", "views_served", "clicks", "refund_note", "created_at")
     list_filter = ("status",)
     search_fields = ("business_name", "text", "user__username", "tx_ref")
     raw_id_fields = ("user",)
-    readonly_fields = ("tx_ref", "flw_tx_id", "views_served", "clicks", "paid_at", "approved_at", "finished_at", "created_at")
+    readonly_fields = ("tx_ref", "flw_tx_id", "views_served", "clicks", "paid_at", "approved_at", "finished_at", "refunded_at", "created_at")
     actions = ["approve_ads", "reject_ads"]
 
-    @admin.action(description="Approve (the advertiser is told to pay)")
+    @admin.action(description="Approve (the paid ad goes live)")
     def approve_ads(self, request, queryset):
-        from django.utils import timezone
-        from .models import Notification
-        n = 0
-        for ad in queryset.filter(status="review"):
-            ad.status = "approved"
-            ad.approved_at = timezone.now()
-            ad.reject_reason = ""
-            ad.save(update_fields=["status", "approved_at", "reject_reason"])
-            Notification.objects.create(
-                user=ad.user, notification_type="system", title="Your ad was approved",
-                body=f"Pay {ad.amount:,.0f} naira to start showing {ad.business_name}.", link="ads")
-            n += 1
-        self.message_user(request, f"Approved {n} ad(s).")
+        from .ads import approve_ad
+        n = sum(1 for ad in queryset.filter(status="review") if approve_ad(ad))
+        self.message_user(request, f"Approved {n} ad(s). They are live now.")
 
-    @admin.action(description="Reject (uses the reason typed on the ad, or a default). Nobody is charged.")
+    @admin.action(description="Reject and refund (uses the reason typed on the ad, or a default)")
     def reject_ads(self, request, queryset):
-        from .models import Notification
-        n = 0
-        for ad in queryset.filter(status__in=["review", "approved"]):
-            ad.status = "rejected"
-            ad.reject_reason = ad.reject_reason or "This ad doesn't fit our rules."
-            ad.save(update_fields=["status", "reject_reason"])
-            Notification.objects.create(
-                user=ad.user, notification_type="system", title="Your ad wasn't approved",
-                body=ad.reject_reason, link="ads")
-            n += 1
-        self.message_user(request, f"Rejected {n} ad(s).")
+        from django.contrib import messages
+        from .ads import reject_ad
+        n = bad = 0
+        for ad in queryset.filter(status__in=["review", "unpaid"]):
+            rejected, refunded, note = reject_ad(ad)
+            n += 1 if rejected else 0
+            if rejected and not refunded:
+                bad += 1
+                self.message_user(request, f"Ad {ad.pk}: {note}. Refund it in Flutterwave by hand.", level=messages.ERROR)
+        self.message_user(request, f"Rejected {n} ad(s)." + (f" {bad} refund(s) need doing by hand." if bad else " Paid ones were refunded."))
