@@ -843,6 +843,9 @@ def txn_json(t, user, detail=False):
         "description": t.description, "bank_name": meta.get("bank_name"), "account_last4": meta.get("account_last4"),
         "created_at": t.created_at.isoformat(),
     }
+    other = t.recipient if direction == "out" else t.sender
+    if direction != "swap" and other is not None and other.pk != user.pk:
+        data["person"] = {"name": _who(other)[0], "username": other.username, "avatar": avatar_of(other)}
     if not detail:
         return data
     s_name, s_user = _who(t.sender)
@@ -892,7 +895,7 @@ class CurrenciesView(Base):
 class TransactionsView(Base):
     def get(self, request):
         qs = (PheralTransaction.objects.filter(Q(sender=request.user) | Q(recipient=request.user))
-              .select_related("currency").order_by("-pk"))
+              .select_related("currency", "sender", "recipient").order_by("-pk"))
         if request.query_params.get("before"):
             qs = qs.filter(pk__lt=(qint(request, "before") or 0))
         if request.query_params.get("type"):
