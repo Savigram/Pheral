@@ -244,6 +244,7 @@ class PheralTransaction(models.Model):
         DATA = "data", "Data"
         CARD_FUNDING = "card_funding", "Card Funding"   # views.py already uses this; it was missing
         STAR = "star", "Pheral Star"
+        AD = "ad", "Ad"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -1643,6 +1644,8 @@ class Ad(models.Model):
     approved_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    pay_method = models.CharField(max_length=10, blank=True)      # "pocket" or "card"
+    pocket_ref = models.CharField(max_length=30, blank=True)      # the Pocket transaction when paid from Pocket
     refunded_at = models.DateTimeField(null=True, blank=True)
     refund_note = models.CharField(max_length=200, blank=True)
 
