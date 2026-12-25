@@ -146,6 +146,8 @@ class GroupsView(Base):
 
 
 class GroupDetailView(Base):
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
+
     @group_guard
     def get(self, request, pk):
         conversation, participant = group_ops.get_group(request.user, pk)
@@ -168,8 +170,23 @@ class GroupDetailView(Base):
             raw = request.data["only_admins_post"]
             conversation.only_admins_post = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
             changed.append("only_admins_post")
+        photo = request.FILES.get("avatar")
+        if photo:
+            if not (photo.content_type or "").startswith("image/"):
+                return invalid({"avatar": "Pick a photo."})
+            if photo.size > 8 * 1024 * 1024:
+                return invalid({"avatar": "Keep the photo under 8MB."})
+            conversation.avatar = photo
+            changed.append("avatar")
+        elif str(request.data.get("remove_avatar", "")).lower() in ("true", "1", "yes"):
+            conversation.avatar = None
+            changed.append("avatar")
         if changed:
             conversation.save(update_fields=changed + ["updated_at"])
+        if "avatar" in changed:
+            group_ops.system_message(conversation, request.user,
+                                     f"@{request.user.username} changed the group photo" if conversation.avatar
+                                     else f"@{request.user.username} removed the group photo")
         return Response(group_json(conversation, participant))
 
 
