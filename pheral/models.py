@@ -1605,3 +1605,47 @@ def _credit_company_wallet(sender, instance, created, **kwargs):
     except Exception:
         import logging
         logging.getLogger(__name__).exception("could not credit company wallet for %s", instance.pk)
+
+# ============================================================
+# ADS (paid posts by creators, brands and small businesses)
+# ============================================================
+
+class Ad(models.Model):
+
+    class AdStatus(models.TextChoices):
+        REVIEW = "review", "In review"
+        APPROVED = "approved", "Approved, waiting for payment"
+        LIVE = "live", "Live"
+        FINISHED = "finished", "Finished"
+        REJECTED = "rejected", "Rejected"
+
+    class Cta(models.TextChoices):
+        NONE = "none", "No button"
+        WHATSAPP = "whatsapp", "Chat on WhatsApp"
+        CALL = "call", "Call"
+        LINK = "link", "Open link"
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="ads")
+    business_name = models.CharField(max_length=80)
+    text = models.CharField(max_length=300)
+    media = CloudinaryField("image", folder="ads", blank=True, null=True)
+    cta_kind = models.CharField(max_length=10, choices=Cta.choices, default=Cta.NONE)
+    cta_value = models.CharField(max_length=300, blank=True)
+    status = models.CharField(max_length=10, choices=AdStatus.choices, default=AdStatus.REVIEW, db_index=True)
+    reject_reason = models.CharField(max_length=200, blank=True)
+    plan_views = models.PositiveIntegerField()
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    views_served = models.PositiveIntegerField(default=0)
+    clicks = models.PositiveIntegerField(default=0)
+    tx_ref = models.CharField(max_length=40, blank=True, db_index=True)
+    flw_tx_id = models.CharField(max_length=40, blank=True, null=True, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.business_name} ({self.status})"
