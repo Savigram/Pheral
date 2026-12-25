@@ -433,7 +433,44 @@ class LinkPreviewView(Base):
         return Response({"preview": hit or None})
 
 
+class ReportUserView(Base):
+    """Report a person. Goes to staff in Django admin."""
+    def post(self, request, username):
+        from .models import UserReport
+        target = User.objects.filter(username__iexact=username.lstrip("@"), is_active=True).first()
+        if not target or target.pk == request.user.pk:
+            return err("invalid", "That person can't be reported.")
+        reason = str(request.data.get("reason", "")).strip()[:40] or "other"
+        details = str(request.data.get("details", "")).strip()[:1000]
+        recent = UserReport.objects.filter(reporter=request.user, reported=target,
+                                           created_at__gte=timezone.now() - timedelta(hours=24)).exists()
+        if not recent:
+            UserReport.objects.create(reporter=request.user, reported=target, reason=reason, details=details)
+        return Response({"ok": True})
+
+
+class CommonGroupsView(Base):
+    """Groups you and this person are both in."""
+    def get(self, request, username):
+        target = User.objects.filter(username__iexact=username.lstrip("@"), is_active=True).first()
+        if not target:
+            return err("not_found", "We couldn't find that person.", 404)
+        mine = ConversationParticipant.objects.filter(user=request.user, conversation__conversation_type="group").values_list("conversation_id", flat=True)
+        convs = Conversation.objects.filter(pk__in=mine, participants__user=target).distinct()[:50]
+        out = []
+        for c in convs:
+            try:
+                av = c.avatar.url if c.avatar else None
+            except Exception:
+                av = None
+            out.append({"id": c.pk, "name": c.name, "avatar": av,
+                        "members": c.participants.count()})
+        return Response({"results": out})
+
+
 urlpatterns = [
+    path("users/<str:username>/report/", ReportUserView.as_view()),
+    path("users/<str:username>/common-groups/", CommonGroupsView.as_view()),
     path("messages/<int:pk>/react/", ReactView.as_view()),
     path("messages/<int:pk>/reactions/", ReactionListView.as_view()),
     path("star/", StarView.as_view()),
