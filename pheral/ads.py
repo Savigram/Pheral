@@ -50,7 +50,7 @@ def _media_url(ad):
 def ad_json(ad, owner=False):
     data = {
         "id": ad.pk, "business": ad.business_name, "text": ad.text, "media": _media_url(ad),
-        "cta_kind": ad.cta_kind, "cta_value": ad.cta_value,
+        "cta_kind": ad.cta_kind, "cta_value": ad.cta_value, "owner": ad.user.username,
     }
     if owner:
         data.update({
@@ -66,7 +66,9 @@ def _clean_cta(kind, value):
     value = (value or "").strip()
     if kind == "none":
         return "", None
-    if kind in ("whatsapp", "call"):
+    if kind == "pheral":
+        return "", None          # opens a chat with the advertiser on Pheral, no number needed
+    if kind == "call":
         digits = re.sub(r"\D", "", value)
         if digits.startswith("0") and len(digits) == 11:
             digits = "234" + digits[1:]
@@ -92,7 +94,7 @@ class AdsView(Base):
 
     def get(self, request):
         from rest_framework.response import Response
-        ads = Ad.objects.filter(user=request.user)[:60]
+        ads = Ad.objects.filter(user=request.user).select_related("user")[:60]
         return Response({"results": [ad_json(a, owner=True) for a in ads]})
 
     def post(self, request):
@@ -106,7 +108,7 @@ class AdsView(Base):
             problems["business"] = "Add your business or creator name."
         if not text:
             problems["text"] = "Write your post."
-        if kind not in ("none", "whatsapp", "call", "link"):
+        if kind not in ("none", "pheral", "call", "link"):
             problems["cta_kind"] = "Pick a button."
         value, bad = _clean_cta(kind, d.get("cta_value"))
         if bad and "cta_kind" not in problems:
@@ -243,7 +245,7 @@ class AdFeedView(Base):
 
     def get(self, request):
         from rest_framework.response import Response
-        live = list(Ad.objects.filter(status=Ad.AdStatus.LIVE).exclude(user=request.user)[:60])
+        live = list(Ad.objects.filter(status=Ad.AdStatus.LIVE).exclude(user=request.user).select_related("user")[:60])
         random.shuffle(live)
         live.sort(key=lambda a: a.views_served / max(a.plan_views, 1))
         return Response({"results": [ad_json(a) for a in live[:3]]})

@@ -1621,7 +1621,7 @@ class Ad(models.Model):
 
     class Cta(models.TextChoices):
         NONE = "none", "No button"
-        WHATSAPP = "whatsapp", "Chat on WhatsApp"
+        PHERAL = "pheral", "Chat on Pheral"
         CALL = "call", "Call"
         LINK = "link", "Open link"
 

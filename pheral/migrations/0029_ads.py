@@ -14,7 +14,7 @@ class Migration(migrations.Migration):
                 ("business_name", models.CharField(max_length=80)),
                 ("text", models.CharField(max_length=300)),
                 ("media", cloudinary.models.CloudinaryField(blank=True, max_length=255, null=True, verbose_name="image")),
-                ("cta_kind", models.CharField(choices=[("none", "No button"), ("whatsapp", "Chat on WhatsApp"), ("call", "Call"), ("link", "Open link")], default="none", max_length=10)),
+                ("cta_kind", models.CharField(choices=[("none", "No button"), ("pheral", "Chat on Pheral"), ("call", "Call"), ("link", "Open link")], default="none", max_length=10)),
                 ("cta_value", models.CharField(blank=True, max_length=300)),
                 ("status", models.CharField(choices=[("review", "In review"), ("approved", "Approved, waiting for payment"), ("live", "Live"), ("finished", "Finished"), ("rejected", "Rejected")], db_index=True, default="review", max_length=10)),
                 ("reject_reason", models.CharField(blank=True, max_length=200)),
