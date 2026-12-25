@@ -1530,3 +1530,14 @@ class AdAdmin(admin.ModelAdmin):
                 bad += 1
                 self.message_user(request, f"Ad {ad.pk}: {note}. Refund it in Flutterwave by hand.", level=messages.ERROR)
         self.message_user(request, f"Rejected {n} ad(s)." + (f" {bad} refund(s) need doing by hand." if bad else " Paid ones were refunded."))
+
+
+from .models import UserReport as _UserReport  # noqa: E402
+
+
+@admin.register(_UserReport)
+class UserReportAdmin(admin.ModelAdmin):
+    list_display = ("id", "reported", "reporter", "reason", "handled", "created_at")
+    list_filter = ("handled", "reason")
+    search_fields = ("reported__username", "reporter__username", "details")
+    raw_id_fields = ("reporter", "reported")

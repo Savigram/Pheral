@@ -1497,6 +1497,22 @@ class Block(models.Model):
         return f"{self.blocker_id} blocked {self.blocked_id}"
 
 
+class UserReport(models.Model):
+    """A person reported another person. Staff read these in Django admin."""
+    reporter = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reports_made")
+    reported = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reports_received")
+    reason = models.CharField(max_length=40)
+    details = models.TextField(blank=True)
+    handled = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.reporter_id} reported {self.reported_id}: {self.reason}"
+
+
 class PaymentRequest(models.Model):
     """"Send me NGN 2,500 for lunch": a card in a direct chat the other person can pay or decline."""
 
