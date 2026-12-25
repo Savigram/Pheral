@@ -2971,6 +2971,14 @@ def get_topup_fee(amount, currency=None):
                         getattr(settings, "TOPUP_FEE_MIN", "0"), currency)
 
 
+def get_group_fee(amount, currency=None):
+    """What a member pays on top when paying into a group. Naira only; the group still gets the full amount."""
+    if currency is not None and str(getattr(currency, "code", "")).upper() != "NGN":
+        return Decimal("0.00")
+    return _percent_fee(amount, getattr(settings, "GROUP_FEE_PERCENT", "0"), getattr(settings, "GROUP_FEE_CAP", "0"),
+                        getattr(settings, "GROUP_FEE_MIN", "0"), currency)
+
+
 def get_deposit_fee(amount, currency=None):
     """What is taken out of money sent to the user's Pheral account number. Never more than half of it."""
     fee = _percent_fee(amount, getattr(settings, "DEPOSIT_FEE_PERCENT", "0"), getattr(settings, "DEPOSIT_FEE_CAP", "0"),
@@ -2987,6 +2995,8 @@ def fee_config():
         "deposit": {"percent": str(getattr(settings, "DEPOSIT_FEE_PERCENT", "0")), "cap": str(getattr(settings, "DEPOSIT_FEE_CAP", "0")),
                     "min": str(getattr(settings, "DEPOSIT_FEE_MIN", "0"))},
         "withdrawal": {"flat": str(getattr(settings, "WITHDRAWAL_FEE", "0")), "tiers": tiers},
+        "group": {"percent": str(getattr(settings, "GROUP_FEE_PERCENT", "0")), "cap": str(getattr(settings, "GROUP_FEE_CAP", "0")),
+                  "min": str(getattr(settings, "GROUP_FEE_MIN", "0"))},
     }
 
 

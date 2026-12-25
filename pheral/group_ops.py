@@ -13,7 +13,7 @@ from django.utils import timezone
 from . import views as core
 from .models import (
     Conversation, ConversationParticipant, GroupLedger, GroupLedgerEntry, LedgerEntry,
-    Message, PheralTransaction, Wallet,
+    Message, PheralTransaction, RevenueRecord, Wallet,
 )
 
 
@@ -58,19 +58,25 @@ def system_message(conversation, actor, text):
 
 
 def contribute(user, conversation, amount):
-    """Personal wallet -> group balance. Returns (txn, message, ledger)."""
+    """Personal wallet -> group balance. The member pays a small fee on top; the group gets the full amount.
+    Returns (txn, message, ledger)."""
     ledger = ensure_ledger(conversation, user)
     wallet_obj = core.get_or_create_wallet(user, ledger.currency)
+    fee = core.get_group_fee(amount, ledger.currency)
+    total = amount + fee
 
     with transaction.atomic():
         locked_ledger = GroupLedger.objects.select_for_update().select_related("currency").get(pk=ledger.pk)
         locked_wallet = Wallet.objects.select_for_update().get(pk=wallet_obj.pk)
 
-        if locked_wallet.balance < amount:
-            raise GroupError("insufficient_balance", "Insufficient wallet balance.", 402)
+        if locked_wallet.balance < total:
+            raise GroupError("insufficient_balance",
+                             "Insufficient wallet balance." if fee <= 0 else
+                             f"Insufficient wallet balance. You need {locked_ledger.currency.symbol}{total:,.2f} "
+                             f"({locked_ledger.currency.symbol}{amount:,.2f} + {locked_ledger.currency.symbol}{fee:,.2f} fee).", 402)
 
         before = locked_wallet.balance
-        locked_wallet.balance -= amount
+        locked_wallet.balance -= total
         locked_wallet.save(update_fields=["balance", "updated_at"])
         locked_ledger.balance += amount
         locked_ledger.save(update_fields=["balance", "updated_at"])
@@ -78,14 +84,22 @@ def contribute(user, conversation, amount):
         txn = PheralTransaction.objects.create(
             sender=user, sender_wallet=locked_wallet,
             transaction_type=PheralTransaction.TransactionType.GROUP_TRANSFER,
-            amount=amount, currency=locked_ledger.currency,
+            amount=amount, fee=fee, currency=locked_ledger.currency,
             status=PheralTransaction.Status.COMPLETED, completed_at=timezone.now(),
             description=f"Contribution to {conversation.name or 'group'}",
         )
         LedgerEntry.objects.create(
             transaction=txn, wallet=locked_wallet, entry_type=LedgerEntry.EntryType.DEBIT, amount=amount,
-            balance_before=before, balance_after=locked_wallet.balance, description="Group contribution",
+            balance_before=before, balance_after=before - amount, description="Group contribution",
         )
+        if fee > 0:
+            LedgerEntry.objects.create(
+                transaction=txn, wallet=locked_wallet, entry_type=LedgerEntry.EntryType.DEBIT, amount=fee,
+                balance_before=before - amount, balance_after=locked_wallet.balance, description="Group payment fee",
+            )
+            RevenueRecord.objects.create(
+                user=user, revenue_type=RevenueRecord.RevenueType.PAYMENT_FEE, amount=fee, currency=locked_ledger.currency,
+                transaction=txn, description="Group payment fee")
         GroupLedgerEntry.objects.create(
             ledger=locked_ledger, user=user, entry_type=GroupLedgerEntry.EntryType.CONTRIBUTION,
             amount=amount, description=f"@{user.username} contributed",
