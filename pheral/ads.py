@@ -350,7 +350,7 @@ class AdFeedView(Base):
         live = list(Ad.objects.filter(status=Ad.AdStatus.LIVE).exclude(user=request.user).select_related("user")[:60])
         random.shuffle(live)
         live.sort(key=lambda a: a.views_served / max(a.plan_views, 1))
-        return Response({"results": [ad_json(a) for a in live[:3]]})
+        return Response({"results": [ad_json(a) for a in live[:5]]})
 
 
 class AdViewedView(Base):
