@@ -340,6 +340,12 @@ DEPOSIT_FEE_PERCENT = os.environ.get("DEPOSIT_FEE_PERCENT", "0.5")
 DEPOSIT_FEE_CAP = os.environ.get("DEPOSIT_FEE_CAP", "100")
 DEPOSIT_FEE_MIN = os.environ.get("DEPOSIT_FEE_MIN", "0")
 
+# Paying into a group (collections and plain contributions): the member pays this ON TOP, the group gets the
+# full amount. Naira only. Set GROUP_FEE_PERCENT to 0 to make it free (for example for a launch month).
+GROUP_FEE_PERCENT = os.environ.get("GROUP_FEE_PERCENT", "1")
+GROUP_FEE_CAP = os.environ.get("GROUP_FEE_CAP", "200")
+GROUP_FEE_MIN = os.environ.get("GROUP_FEE_MIN", "10")
+
 # Percent of each currency conversion Pheral keeps (views.py reads this).
 FX_MARGIN_PERCENT = os.environ.get("FX_MARGIN_PERCENT", "1.5")
 FX_QUOTE_TTL_SECONDS = int(os.environ.get("FX_QUOTE_TTL_SECONDS", "45"))
