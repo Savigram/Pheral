@@ -1613,8 +1613,8 @@ def _credit_company_wallet(sender, instance, created, **kwargs):
 class Ad(models.Model):
 
     class AdStatus(models.TextChoices):
-        REVIEW = "review", "In review"
-        APPROVED = "approved", "Approved, waiting for payment"
+        UNPAID = "unpaid", "Waiting for payment"
+        REVIEW = "review", "Paid, in review"
         LIVE = "live", "Live"
         FINISHED = "finished", "Finished"
         REJECTED = "rejected", "Rejected"
@@ -1631,7 +1631,7 @@ class Ad(models.Model):
     media = CloudinaryField("image", folder="ads", blank=True, null=True)
     cta_kind = models.CharField(max_length=10, choices=Cta.choices, default=Cta.NONE)
     cta_value = models.CharField(max_length=300, blank=True)
-    status = models.CharField(max_length=10, choices=AdStatus.choices, default=AdStatus.REVIEW, db_index=True)
+    status = models.CharField(max_length=10, choices=AdStatus.choices, default=AdStatus.UNPAID, db_index=True)
     reject_reason = models.CharField(max_length=200, blank=True)
     plan_views = models.PositiveIntegerField()
     amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -1643,6 +1643,8 @@ class Ad(models.Model):
     approved_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    refunded_at = models.DateTimeField(null=True, blank=True)
+    refund_note = models.CharField(max_length=200, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
