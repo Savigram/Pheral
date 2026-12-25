@@ -22,8 +22,9 @@ from django.utils import timezone
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 
 from . import views as core
-from .api import Base, MoneyThrottle, err, invalid
-from .models import Ad, Currency, Notification, RevenueRecord
+from .api import Base, MoneyThrottle, err, idempotent, invalid
+from .models import Ad, Currency, LedgerEntry, Notification, PheralTransaction, RevenueRecord, Wallet
+from .pin_core import requires_pin
 
 logger = logging.getLogger("pheral")
 
@@ -56,7 +57,7 @@ def ad_json(ad, owner=False):
     if owner:
         data.update({
             "status": ad.status, "reject_reason": ad.reject_reason, "plan_views": ad.plan_views,
-            "amount": str(ad.amount), "views": ad.views_served, "clicks": ad.clicks,
+            "amount": str(ad.amount), "views": ad.views_served, "clicks": ad.clicks, "paid_with": ad.pay_method,
             "created_at": ad.created_at.isoformat(), "refunded": bool(ad.refunded_at),
         })
     return data
@@ -256,11 +257,56 @@ def go_live_if_paid(ad_id, flw_id):
             return False
         ad.status = Ad.AdStatus.REVIEW
         ad.flw_tx_id = str(flw_id)
+        ad.pay_method = "card"
         ad.paid_at = timezone.now()
-        ad.save(update_fields=["status", "flw_tx_id", "paid_at"])
+        ad.save(update_fields=["status", "flw_tx_id", "pay_method", "paid_at"])
         Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
                                     title="Payment received", body=f"{ad.business_name} is now being reviewed.", link="ads")
     return True
+
+
+class AdPocketPayView(Base):
+    """Pay for an unpaid ad from Pocket. Needs the Pocket PIN, like every money action."""
+    throttle_classes = [MoneyThrottle]
+
+    @requires_pin
+    @idempotent
+    def post(self, request, pk):
+        from rest_framework.response import Response
+        ad = Ad.objects.filter(pk=pk, user=request.user).first()
+        if not ad:
+            return err("not_found", "Ad not found.", 404)
+        if ad.status != Ad.AdStatus.UNPAID:
+            return err("not_payable", "This ad is not waiting for payment.")
+        ngn = Currency.objects.filter(code__iexact="NGN", is_active=True).first()
+        home = core.get_default_currency(request.user)
+        if not ngn or (home and home.pk != ngn.pk):
+            return err("currency_mismatch", "Ads are paid in naira. Pay by card instead.")
+        txn, error = core._debit_wallet_for_bill(
+            request.user, ad.amount, ngn, PheralTransaction.TransactionType.AD,
+            description=f"Ad: {ad.business_name}", metadata={"product": "ad", "ad": ad.pk, "views": ad.plan_views})
+        if error:
+            return err("insufficient_balance", error, 402)
+        try:
+            with transaction.atomic():
+                locked = Ad.objects.select_for_update().get(pk=ad.pk)
+                if locked.status != Ad.AdStatus.UNPAID:
+                    raise ValueError("ad no longer unpaid")
+                locked.status = Ad.AdStatus.REVIEW
+                locked.pay_method = "pocket"
+                locked.pocket_ref = txn.reference
+                locked.paid_at = timezone.now()
+                locked.save(update_fields=["status", "pay_method", "pocket_ref", "paid_at"])
+                txn.status = PheralTransaction.Status.COMPLETED
+                txn.completed_at = timezone.now()
+                txn.save(update_fields=["status", "completed_at"])
+                Notification.objects.create(user=request.user, notification_type=Notification.NotificationType.SYSTEM,
+                                            title="Payment received", body=f"{ad.business_name} is now being reviewed.", link="ads")
+        except Exception:
+            logger.exception("Ad %s Pocket payment failed after the debit (%s); refunding", ad.pk, txn.reference)
+            core._refund_failed_bill(txn)
+            return err("failed", "We couldn't finish that payment. You were not charged.", 500)
+        return Response({"status": Ad.AdStatus.REVIEW, "reference": txn.reference}, status=201)
 
 
 class AdVerifyView(Base):
@@ -353,6 +399,28 @@ def refund_ad(ad):
     return False, ("refund refused: " + str(body.get("message", ""))[:120]).strip()
 
 
+def refund_ad_to_pocket(ad):
+    """Puts the money back into the advertiser's Pocket. Returns (ok, note). Never raises."""
+    try:
+        with transaction.atomic():
+            txn = PheralTransaction.objects.select_for_update().filter(reference=ad.pocket_ref).first()
+            if not txn or txn.status != PheralTransaction.Status.COMPLETED:
+                return False, "Pocket payment not found or already reversed"
+            wallet = Wallet.objects.select_for_update().get(pk=txn.sender_wallet_id)
+            before = wallet.balance
+            wallet.balance += txn.amount
+            wallet.save(update_fields=["balance", "updated_at"])
+            txn.status = PheralTransaction.Status.REVERSED
+            txn.save(update_fields=["status"])
+            LedgerEntry.objects.create(
+                transaction=txn, wallet=wallet, entry_type=LedgerEntry.EntryType.CREDIT, amount=txn.amount,
+                balance_before=before, balance_after=wallet.balance, description="Ad refunded")
+        return True, ""
+    except Exception:
+        logger.exception("Ad %s Pocket refund failed", ad.pk)
+        return False, "Pocket refund failed"
+
+
 def approve_ad(ad):
     """Staff approve a paid ad: it goes live and the payment is counted as revenue."""
     with transaction.atomic():
@@ -367,7 +435,8 @@ def approve_ad(ad):
         if ngn:
             RevenueRecord.objects.create(user=ad.user, revenue_type=RevenueRecord.RevenueType.SPONSORED_POST,
                                          amount=ad.amount, currency=ngn, description=f"Ad {ad.pk}: {ad.plan_views:,} views",
-                                         metadata={"ad": ad.pk, "flw_tx_id": ad.flw_tx_id})
+                                         transaction=PheralTransaction.objects.filter(reference=ad.pocket_ref).first() if ad.pocket_ref else None,
+                                         metadata={"ad": ad.pk, "flw_tx_id": ad.flw_tx_id, "pocket_ref": ad.pocket_ref})
         Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
                                     title="Your ad is live", body=f"{ad.business_name} is now showing in Updates.", link="ads")
     return True
@@ -382,7 +451,7 @@ def reject_ad(ad):
         was_paid = ad.status == Ad.AdStatus.REVIEW
         ok, note = True, ""
         if was_paid:
-            ok, note = refund_ad(ad)
+            ok, note = refund_ad_to_pocket(ad) if ad.pay_method == "pocket" else refund_ad(ad)
             if ok:
                 ad.refunded_at = timezone.now()
             else:
@@ -390,7 +459,7 @@ def reject_ad(ad):
         ad.status = Ad.AdStatus.REJECTED
         ad.reject_reason = ad.reject_reason or "This ad doesn't fit our rules."
         ad.save(update_fields=["status", "reject_reason", "refunded_at", "refund_note"])
-        body = ad.reject_reason + (f" Your {ad.amount:,.0f} naira is being refunded." if was_paid else "")
+        body = ad.reject_reason + ((f" Your {ad.amount:,.0f} naira was returned to your Pocket." if ad.pay_method == "pocket" else f" Your {ad.amount:,.0f} naira is being refunded.") if was_paid else "")
         Notification.objects.create(user=ad.user, notification_type=Notification.NotificationType.SYSTEM,
                                     title="Your ad wasn't approved", body=body, link="ads")
     return True, ok, note
@@ -402,6 +471,7 @@ urlpatterns = [
     path("ads/feed/", AdFeedView.as_view()),
     path("ads/<int:pk>/", AdDetailView.as_view()),
     path("ads/<int:pk>/pay/", AdPayView.as_view()),
+    path("ads/<int:pk>/pay-pocket/", AdPocketPayView.as_view()),
     path("ads/<int:pk>/verify/", AdVerifyView.as_view()),
     path("ads/<int:pk>/viewed/", AdViewedView.as_view()),
     path("ads/<int:pk>/clicked/", AdClickedView.as_view()),
