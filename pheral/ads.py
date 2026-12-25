@@ -137,6 +137,63 @@ class AdsView(Base):
         return Response(ad_json(ad, owner=True), status=201)
 
 
+class AdDetailView(Base):
+    """Edit your own ad while it is unpaid or in review. Live, finished and rejected ads are locked."""
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
+
+    def patch(self, request, pk):
+        from rest_framework.response import Response
+        ad = Ad.objects.filter(pk=pk, user=request.user).select_related("user").first()
+        if not ad:
+            return err("not_found", "Ad not found.", 404)
+        if ad.status not in (Ad.AdStatus.UNPAID, Ad.AdStatus.REVIEW):
+            return err("locked", "This ad can't be edited any more.", 409)
+        d = request.data
+        problems = {}
+        if "business" in d:
+            ad.business_name = str(d.get("business", "")).strip()[:80]
+            if not ad.business_name:
+                problems["business"] = "Add your business or creator name."
+        if "text" in d:
+            ad.text = str(d.get("text", "")).strip()[:300]
+            if not ad.text:
+                problems["text"] = "Write your post."
+        if "cta_kind" in d or "cta_value" in d:
+            kind = str(d.get("cta_kind", ad.cta_kind)).strip()
+            if kind not in ("none", "pheral", "call", "link"):
+                problems["cta_kind"] = "Pick a button."
+            else:
+                value, bad = _clean_cta(kind, d.get("cta_value", ad.cta_value))
+                if bad:
+                    problems["cta_value"] = bad
+                ad.cta_kind, ad.cta_value = kind, value
+        # The plan can only change before payment (what was paid is what was bought).
+        if "plan_views" in d and ad.status == Ad.AdStatus.UNPAID:
+            try:
+                views = int(d.get("plan_views"))
+            except (TypeError, ValueError):
+                views = 0
+            price = _plan_price(views)
+            if price is None:
+                problems["plan_views"] = "Pick one of the plans."
+            else:
+                ad.plan_views, ad.amount = views, price
+        media = request.FILES.get("media")
+        if media:
+            if not (media.content_type or "").startswith("image/"):
+                problems["media"] = "Only photos can be used in an ad."
+            elif media.size > AD_MAX_IMAGE_MB * 1024 * 1024:
+                problems["media"] = f"Keep the photo under {AD_MAX_IMAGE_MB}MB."
+            else:
+                ad.media = media
+        if d.get("remove_media") in (True, "true", "True", "1", 1) and not media:
+            ad.media = None
+        if problems:
+            return invalid(problems)
+        ad.save()
+        return Response(ad_json(ad, owner=True))
+
+
 class AdPayView(Base):
     """An unpaid ad: get a Flutterwave payment link to open in the in-app browser."""
     throttle_classes = [MoneyThrottle]
@@ -343,6 +400,7 @@ urlpatterns = [
     path("ads/plans/", AdPlansView.as_view()),
     path("ads/", AdsView.as_view()),
     path("ads/feed/", AdFeedView.as_view()),
+    path("ads/<int:pk>/", AdDetailView.as_view()),
     path("ads/<int:pk>/pay/", AdPayView.as_view()),
     path("ads/<int:pk>/verify/", AdVerifyView.as_view()),
     path("ads/<int:pk>/viewed/", AdViewedView.as_view()),
