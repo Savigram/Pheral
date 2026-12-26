@@ -128,7 +128,19 @@ def push_message(message):
     on_commit so a client never receives a message whose row isn't visible yet,
     or one from a payment that later rolled back. Outside a transaction it runs now.
     """
-    transaction.on_commit(lambda: run_in_background(broadcast_message, message))
+    def go():
+        # Read what is needed now, on this request's own database connection; a background thread would
+        # first have to open a new one, which delays the other person's phone.
+        try:
+            from .consumers import prepare_broadcast, send_prepared
+            prepared = prepare_broadcast(message)
+        except Exception:
+            logging.getLogger(__name__).exception("prepare_broadcast failed")
+            run_in_background(broadcast_message, message)
+            return
+        run_in_background(send_prepared, *prepared)
+
+    transaction.on_commit(go)
 
 
 # ============================================================

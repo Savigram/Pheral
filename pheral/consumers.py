@@ -178,6 +178,33 @@ def broadcast_message(message):
         logger.exception("broadcast_message failed for message %s", message.pk)
 
 
+def prepare_broadcast(message):
+    """Does the database part of a broadcast on the caller's own connection (cheap), so the thread that
+    sends it needs no database connection of its own (opening one is the slow part)."""
+    payload = serialize_message(message)
+    user_ids = list(ConversationParticipant.objects.filter(conversation_id=message.conversation_id)
+                    .values_list("user_id", flat=True))
+    return message.conversation_id, payload, user_ids
+
+
+def send_prepared(conversation_id, payload, user_ids):
+    """Sends a prepared broadcast to the open chat and to every participant's inbox. No database use."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        async_to_sync(layer.group_send)(
+            f"chat_{conversation_id}", {"type": "chat_message_event", **payload},
+        )
+        for user_id in user_ids:
+            async_to_sync(layer.group_send)(
+                inbox_group(user_id),
+                {"type": "inbox_event", "conversation_id": conversation_id, "message": payload},
+            )
+    except Exception:
+        logger.exception("send_prepared failed for conversation %s", conversation_id)
+
+
 def inbox_group(user_id):
     return f"inbox_{user_id}"
 
