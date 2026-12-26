@@ -7,6 +7,7 @@ Three small pieces are copied from views.py because they were tied to request/re
 activate_user, _save_message, accept_gig. If you change the web version, change these too.
 """
 import hmac
+import json
 import logging
 import re
 import uuid
