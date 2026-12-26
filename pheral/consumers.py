@@ -779,6 +779,9 @@ class InboxConsumer(AsyncWebsocketConsumer):
         if isinstance(data, dict) and data.get("type") == "presence":
             await self.heartbeat()
             return
+        if isinstance(data, dict) and data.get("type") == "send":
+            await self.handle_send(data)
+            return
         if not isinstance(data, dict) or data.get("type") != "typing":
             return
         try:
@@ -796,6 +799,53 @@ class InboxConsumer(AsyncWebsocketConsumer):
                 )
         except Exception:
             logger.exception("Inbox typing failed")
+
+    async def handle_send(self, data):
+        """
+        A text message sent over this connection. Answers on the same connection: {"kind": "ack", ...}
+        with the saved message, or {"kind": "nack", ...} with a reason. The sender's phone treats a
+        missing answer as "use the normal send instead"; sending the same client_id twice never makes
+        two messages.
+        """
+        client_id = str(data.get("client_id") or "")[:64]
+        try:
+            conversation_id = int(data.get("conversation_id"))
+        except (TypeError, ValueError):
+            await self.send_nack(client_id, "invalid", "Nothing to send.")
+            return
+        # Flood guard: at most 30 sends in any 10 seconds on one connection.
+        now = timezone.now().timestamp()
+        recent = [t for t in getattr(self, "_sends", []) if now - t < 10]
+        if len(recent) >= 30:
+            self._sends = recent
+            await self.send_nack(client_id, "rate", "You're sending too fast. Try again in a moment.")
+            return
+        recent.append(now)
+        self._sends = recent
+        try:
+            result, error = await self.save_text(conversation_id, data.get("content"), data.get("reply_to"), client_id)
+        except Exception:
+            logger.exception("Live send failed")
+            await self.send_nack(client_id, "server", "Could not send. Try again.")
+            return
+        if error:
+            await self.send_nack(client_id, error[0], error[1])
+            return
+        await self.send(text_data=json.dumps({"kind": "ack", "client_id": client_id,
+                                              "conversation_id": conversation_id, "message": result}))
+
+    async def send_nack(self, client_id, code, text):
+        await self.send(text_data=json.dumps({"kind": "nack", "client_id": client_id, "code": code, "text": text}))
+
+    @database_sync_to_async
+    def save_text(self, conversation_id, content, reply_to, client_id):
+        from .api import send_text_live
+        user = get_user_model().objects.get(pk=self.user_id)
+        try:
+            reply_id = int(reply_to) if reply_to else None
+        except (TypeError, ValueError):
+            reply_id = None
+        return send_text_live(user, conversation_id, content, reply_id, client_id)
 
     async def typing_targets(self, conversation_id):
         """Who should see 'typing...' for this chat. Empty if the sender isn't in it or it is a big group."""

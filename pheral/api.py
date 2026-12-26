@@ -592,6 +592,35 @@ def _save_message(user, conversation, participant, content, attachment, voice_no
     return message
 
 
+def send_text_live(user, conversation_id, content, reply_to_id, client_id):
+    """
+    A text message sent over the app's live connection. Same rules as MessagesView.post (member of the
+    chat, not blocked, admins-only groups), same saving and broadcasting (_save_message).
+    Returns (message_json, None) or (None, (code, text)). Sync: call it from a thread.
+    """
+    conv = Conversation.objects.filter(pk=conversation_id, is_active=True, participants__user=user).first()
+    if conv is None:
+        return None, ("not_found", "We couldn't find that chat.")
+    part = ConversationParticipant.objects.filter(conversation=conv, user=user).first()
+    if part is None:
+        return None, ("not_found", "We couldn't find that chat.")
+    peer = direct_peer(conv, user)
+    if peer is not None and blocked_between(user, peer):
+        return None, ("blocked", "You can't do that with this person.")
+    if conv.only_admins_post and not part.is_admin:
+        return None, ("admins_only", "Only admins can send messages in this group.")
+    content = str(content or "").strip()
+    if not content:
+        return None, ("empty", "Nothing to send.")
+    if len(content) > 8000:
+        return None, ("too_long", "That message is too long.")
+    message = _save_message(user, conv, part, content, None, None, reply_to_id or None,
+                            str(client_id or "").strip()[:64])
+    if message is None:
+        return None, ("empty", "Nothing to send.")
+    return message_json(message, user), None
+
+
 class MessagesView(Base):
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
