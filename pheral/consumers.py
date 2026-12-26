@@ -156,6 +156,7 @@ def serialize_message(message):
         "expires_iso": message.expires_at.isoformat() if message.expires_at else None,
         "sender_star": message.sender_id in star_user_ids() if message.sender_id else False,
         "status_reply": _status_reply(message),
+        "edited": bool(getattr(message, "edited_at", None)),
     }
 
 
