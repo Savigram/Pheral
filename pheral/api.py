@@ -492,6 +492,7 @@ class ConversationsView(Base):
                 "other_star": bool(other and other.pk in stars),
                 "disappear_seconds": c.disappear_seconds,
                 "last_message": ({"type": m.message_type, "content": m.content, "mine": m.sender_id == u.pk,
+                                  "sender": ((m.sender.first_name or m.sender.username) if m.sender else ""),
                                   "at": m.created_at.isoformat(), **_tick_state(m, c.peers, u)} if m else None),
                 "unread": p.unread, "pinned": p.is_pinned, "muted": p.is_muted, "archived": p.is_archived,
                 "sort_at": (m.created_at if m else c.created_at),
