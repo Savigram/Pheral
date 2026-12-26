@@ -138,7 +138,11 @@ def push_message(message):
             logging.getLogger(__name__).exception("prepare_broadcast failed")
             run_in_background(broadcast_message, message)
             return
-        run_in_background(send_prepared, *prepared)
+        # Sent right here, not from a new thread. A plain thread has no running event loop, so every
+        # group_send there opens a fresh Redis connection (slow, and it is what made messages land late
+        # in the other person's open chat). Here the send reuses the server's already-open connection and
+        # takes a few milliseconds; the sender's answer is not held up by anything slow.
+        send_prepared(*prepared)
 
     transaction.on_commit(go)
 
