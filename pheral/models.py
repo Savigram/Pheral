@@ -415,6 +415,8 @@ class Message(models.Model):
     client_id = models.CharField(max_length=64, blank=True, default="")
     # Disappearing messages: after this moment the message is deleted for everyone.
     expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Set when the sender edits a text message (within the edit window).
+    edited_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 

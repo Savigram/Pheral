@@ -11,7 +11,7 @@ import logging
 import re
 import uuid
 from decimal import Decimal
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import wraps
 
 import requests
@@ -709,6 +709,33 @@ class MessageDetailView(Base):
         m.content = ""
         m.save(update_fields=["is_deleted", "content"])
         return Response(status=204)
+
+
+    def patch(self, request, pk):
+        """Edit your own text message for a short time after sending. Everyone's phone updates live."""
+        m = get_object_or_404(Message.objects.select_related("conversation"), pk=pk, sender=request.user)
+        if m.is_deleted or m.message_type != "text":
+            return err("invalid", "This message can't be edited.")
+        window = int(getattr(settings, "MESSAGE_EDIT_MINUTES", 15))
+        if timezone.now() - m.created_at > timedelta(minutes=window):
+            return err("too_late", f"Messages can only be edited for {window} minutes after sending.")
+        if m.expires_at and m.expires_at <= timezone.now():
+            return err("invalid", "This message can't be edited.")
+        peer = direct_peer(m.conversation, request.user)
+        if peer is not None and blocked_between(request.user, peer):
+            return blocked_response()
+        content = str(request.data.get("content", "")).strip()
+        if not content:
+            return err("empty", "A message can't be empty.")
+        if len(content) > 4000:
+            return err("invalid", "That message is too long.")
+        if content == m.content:
+            return Response(message_json(m, request.user))
+        m.content = content
+        m.edited_at = timezone.now()
+        m.save(update_fields=["content", "edited_at"])
+        core.push_message(m)        # same live path as a new message; phones replace the old text
+        return Response(message_json(m, request.user))
 
 
 class DeliveredView(Base):
