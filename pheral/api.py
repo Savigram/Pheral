@@ -1779,10 +1779,21 @@ def push_chat_message(sender, instance, created, **kwargs):
         ids = list(ConversationParticipant.objects.filter(conversation=message.conversation, is_muted=False)
                    .exclude(user_id=message.sender_id).values_list("user_id", flat=True))
         if ids:
+            extra = {"kind": "chat", "conv": message.conversation_id, "group": "1" if group else "0",
+                     "who": who, "text": preview}
+            # The push carries the message itself, so the phone can save it the instant the push lands,
+            # without another request. Pushes are limited to 4 KB, so a big one is left out and the phone
+            # fetches it instead.
+            try:
+                from .consumers import serialize_message
+                packed = json.dumps(serialize_message(message), separators=(",", ":"))
+                if len(packed.encode("utf-8")) <= 2600:
+                    extra["msg"] = packed
+            except Exception:
+                pass
             send_mobile_push_many(ids, (message.conversation.name or "Group") if group else who,
                                   f"{who}: {preview}" if group else preview, f"chat:{message.conversation_id}",
-                                  {"kind": "chat", "conv": message.conversation_id, "group": "1" if group else "0",
-                                   "who": who, "text": preview})
+                                  extra)
 
     transaction.on_commit(lambda: core.run_in_background(go))
 
