@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -193,15 +194,22 @@ def send_prepared(conversation_id, payload, user_ids):
     layer = get_channel_layer()
     if layer is None:
         return
+    async def send_all():
+        # One round of sends at the same time. Several separate async_to_sync calls would each wait for
+        # the last one, and from a plain thread each would open its own Redis connection.
+        sends = [layer.group_send(f"chat_{conversation_id}", {"type": "chat_message_event", **payload})]
+        sends += [
+            layer.group_send(inbox_group(user_id),
+                             {"type": "inbox_event", "conversation_id": conversation_id, "message": payload})
+            for user_id in user_ids
+        ]
+        results = await asyncio.gather(*sends, return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception):
+                logger.error("group_send failed for conversation %s: %r", conversation_id, r)
+
     try:
-        async_to_sync(layer.group_send)(
-            f"chat_{conversation_id}", {"type": "chat_message_event", **payload},
-        )
-        for user_id in user_ids:
-            async_to_sync(layer.group_send)(
-                inbox_group(user_id),
-                {"type": "inbox_event", "conversation_id": conversation_id, "message": payload},
-            )
+        async_to_sync(send_all)()
     except Exception:
         logger.exception("send_prepared failed for conversation %s", conversation_id)
 
