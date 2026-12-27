@@ -1672,3 +1672,44 @@ class Ad(models.Model):
 
     def __str__(self):
         return f"{self.business_name} ({self.status})"
+
+
+class BusinessProfile(models.Model):
+    """A business, brand or organisation on Pheral. One per person, created from a normal account."""
+    owner = models.OneToOneField(User, on_delete=models.CASCADE, related_name="business")
+    name = models.CharField(max_length=80)
+    category = models.CharField(max_length=20, default="other", db_index=True)
+    description = models.CharField(max_length=500, blank=True)
+    address = models.CharField(max_length=160, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
+    hours = models.CharField(max_length=120, blank=True)
+    logo = CloudinaryField("image", folder="business_logos", blank=True, null=True)
+    is_verified = models.BooleanField(default=False)    # set by staff after checking the business, never by the app
+    is_active = models.BooleanField(default=True)       # staff can switch a business off
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_verified", "-created_at"]
+
+    def __str__(self):
+        return f"{self.name} (@{self.owner.username})"
+
+
+class BusinessItem(models.Model):
+    """One product or service in a business catalogue. A null price means "ask for the price"."""
+    business = models.ForeignKey(BusinessProfile, on_delete=models.CASCADE, related_name="items")
+    name = models.CharField(max_length=80)
+    description = models.CharField(max_length=400, blank=True)
+    price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    currency_code = models.CharField(max_length=3, default="NGN")
+    photo = CloudinaryField("image", folder="business_items", blank=True, null=True)
+    is_available = models.BooleanField(default=True)
+    position = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "-created_at"]
+
+    def __str__(self):
+        return f"{self.name} ({self.business_id})"

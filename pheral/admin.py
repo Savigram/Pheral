@@ -1541,3 +1541,39 @@ class UserReportAdmin(admin.ModelAdmin):
     list_filter = ("handled", "reason")
     search_fields = ("reported__username", "reporter__username", "details")
     raw_id_fields = ("reporter", "reported")
+
+
+from .models import BusinessItem as _BusinessItem, BusinessProfile as _BusinessProfile
+
+
+class _BusinessItemInline(admin.TabularInline):
+    model = _BusinessItem
+    extra = 0
+    fields = ("name", "price", "is_available")
+
+
+@admin.register(_BusinessProfile)
+class BusinessProfileAdmin(admin.ModelAdmin):
+    list_display = ("id", "name", "owner", "category", "is_verified", "is_active", "created_at")
+    list_filter = ("is_verified", "is_active", "category")
+    search_fields = ("name", "description", "owner__username", "phone")
+    raw_id_fields = ("owner",)
+    readonly_fields = ("created_at", "updated_at")
+    inlines = [_BusinessItemInline]
+    actions = ["verify", "unverify", "switch_off", "switch_on"]
+
+    @admin.action(description="Mark as verified (after checking the business)")
+    def verify(self, request, queryset):
+        self.message_user(request, f"Verified {queryset.update(is_verified=True)} business(es).")
+
+    @admin.action(description="Remove the verified tick")
+    def unverify(self, request, queryset):
+        self.message_user(request, f"Updated {queryset.update(is_verified=False)} business(es).")
+
+    @admin.action(description="Switch off (hidden from the directory)")
+    def switch_off(self, request, queryset):
+        self.message_user(request, f"Switched off {queryset.update(is_active=False)} business(es).")
+
+    @admin.action(description="Switch back on")
+    def switch_on(self, request, queryset):
+        self.message_user(request, f"Switched on {queryset.update(is_active=True)} business(es).")
