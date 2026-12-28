@@ -231,7 +231,9 @@ def approve_withdrawal(user, request_id):
             _finish(req, user, WithdrawalRequest.Status.DECLINED)
             system_message(conversation, user, f"Withdrawal request closed: @{req.requester.username} is no longer an admin")
             return req                                  # returned, not raised: raising would roll back the closing above
-        WithdrawalApproval.objects.get_or_create(request=req, user=user)
+        if req.approvals.filter(user=user).exists():
+            raise GroupError("already_approved", "You have already approved this one. Another admin has to approve it.", 409)
+        WithdrawalApproval.objects.create(request=req, user=user)
         count = valid_approvals(req)
         symbol = conversation.group_ledger.currency.symbol
         if count < req.required:
