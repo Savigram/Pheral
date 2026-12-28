@@ -2098,6 +2098,9 @@ def group_withdraw(request, conversation_id):
     )
     get_object_or_404(ConversationParticipant, conversation=conversation, user=request.user, is_admin=True)
     ledger = get_object_or_404(GroupLedger, conversation=conversation)
+    if ledger.approvals_required > 1:
+        messages.error(request, "This group needs more than one admin to approve withdrawals. Use the Pheral app.")
+        return redirect("group_chat", conversation_id=conversation.pk)
 
     amount = parse_amount(request.POST.get("amount"))
     if amount is None:

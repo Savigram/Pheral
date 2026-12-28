@@ -74,7 +74,8 @@ def ledger_json(ledger):
     if ledger is None:
         return None
     return {"currency": ledger.currency.code, "symbol": ledger.currency.symbol,
-            "balance": str(ledger.balance), "withdrawal_fee": str(ledger.withdrawal_fee)}
+            "balance": str(ledger.balance), "withdrawal_fee": str(ledger.withdrawal_fee),
+            "approvals_required": ledger.approvals_required}
 
 
 def member_json(p):
@@ -93,6 +94,8 @@ def group_json(conversation, participant, members=True):
         "created_at": conversation.created_at.isoformat(),
         "only_admins_post": conversation.only_admins_post,
         "invite_code": conversation.invite_code if participant.is_admin else None,
+        "is_class": conversation.is_class, "school": conversation.school, "department": conversation.department,
+        "level": conversation.level, "class_session": conversation.class_session,
     }
     rows = list(ConversationParticipant.objects.filter(conversation=conversation)
                 .select_related("user").order_by("-is_admin", "joined_at"))
@@ -100,6 +103,32 @@ def group_json(conversation, participant, members=True):
     if members:
         data["members"] = [member_json(p) for p in rows]
     return data
+
+
+CLASS_LEVELS = ("100L", "200L", "300L", "400L", "500L", "600L")
+
+
+def class_fields(data, required):
+    """Reads is_class / school / department / level / class_session from a request body.
+    Returns ({field: value}, None) or (None, {field: message}). A class group needs a school and a level."""
+    raw = data.get("is_class")
+    is_class = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
+    out = {"is_class": is_class}
+    if not is_class:
+        out.update({"school": "", "department": "", "level": "", "class_session": ""})
+        return out, None
+    school = str(data.get("school", "")).strip()[:120]
+    level = str(data.get("level", "")).strip().upper()[:20]
+    problems = {}
+    if required and not school:
+        problems["school"] = "Add your school."
+    if required and level not in CLASS_LEVELS:
+        problems["level"] = "Pick your level."
+    if problems:
+        return None, problems
+    out.update({"school": school, "department": str(data.get("department", "")).strip()[:120],
+                "level": level, "class_session": str(data.get("class_session", "")).strip()[:20]})
+    return out, None
 
 
 def _users_from(usernames):
@@ -131,11 +160,14 @@ class GroupsView(Base):
         users, missing = _users_from(usernames)
         users = [u for u in users if u.pk != request.user.pk]
         currency = core.get_default_currency(request.user)
+        klass, problems = class_fields(request.data, required=True)
+        if problems:
+            return invalid(problems)
 
         with transaction.atomic():
             conversation = Conversation.objects.create(
                 conversation_type=Conversation.ConversationType.GROUP, name=name,
-                description=str(request.data.get("description", "")).strip()[:1000], created_by=request.user)
+                description=str(request.data.get("description", "")).strip()[:1000], created_by=request.user, **klass)
             mine = ConversationParticipant.objects.create(conversation=conversation, user=request.user, is_admin=True)
             ConversationParticipant.objects.bulk_create(
                 [ConversationParticipant(conversation=conversation, user=u) for u in users])
@@ -170,6 +202,13 @@ class GroupDetailView(Base):
             raw = request.data["only_admins_post"]
             conversation.only_admins_post = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
             changed.append("only_admins_post")
+        if "is_class" in request.data:
+            klass, problems = class_fields(request.data, required=True)
+            if problems:
+                return invalid(problems)
+            for key, value in klass.items():
+                setattr(conversation, key, value)
+            changed += list(klass.keys())
         photo = request.FILES.get("avatar")
         if photo:
             if not (photo.content_type or "").startswith("image/"):
@@ -390,6 +429,10 @@ class GroupWithdrawView(Base):
         amount = core.parse_amount(request.data.get("amount"))
         if amount is None:
             return invalid({"amount": "Enter a valid amount."})
+        if group_ops.ensure_ledger(conversation, request.user).approvals_required > 1:
+            req = group_ops.request_withdrawal(request.user, conversation, amount, str(request.data.get("note", "")).strip())
+            return Response({"pending": True, "request_id": req.pk, "required": req.required,
+                             "message": message_json(req.message, request.user)}, status=202)
         txn, message, ledger = group_ops.withdraw(request.user, conversation, amount)
         return Response({"reference": txn.reference, "fee": str(txn.fee), "group_balance": str(ledger.balance),
                          "message": message_json(message, request.user)}, status=201)
