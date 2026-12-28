@@ -11,6 +11,7 @@ from django.db.models import Count
 from django.shortcuts import get_object_or_404
 from django.urls import path
 from django.utils import timezone
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from . import group_ops
@@ -51,6 +52,7 @@ def withdrawal_json(req, user):
 
 class WalletSettingsView(Base):
     """Admins choose how many different admins must agree before money leaves the group balance."""
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     @requires_pin
     @group_guard
