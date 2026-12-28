@@ -31,6 +31,8 @@ _PREVIEWS = {
     "hire": "💼 Hire request",
     "request": "💸 Payment request",
     "collection": "👥 Collection",
+    "poll": "📊 Poll",
+    "withdrawal": "💸 Withdrawal request",
 }
 
 
@@ -79,6 +81,43 @@ def _collection_summary(message):
                 "creator_id": col.creator_id}
     except Exception:
         logger.exception("Could not summarise collection for message %s", message.pk)
+        return None
+
+
+def _poll_summary(message):
+    """Question, options and counts of a poll card. My own vote is not here (this JSON is the same for
+    everyone); the app asks GET /polls/<id>/ for that."""
+    if message.message_type != "poll":
+        return None
+    try:
+        poll = message.poll
+        from django.db.models import Count
+        counts = dict(poll.votes.values_list("option_id").annotate(c=Count("id")))
+        voters = poll.votes.values("user").distinct().count()
+        closed = poll.is_closed or (poll.closes_at is not None and poll.closes_at <= timezone.now())
+        return {"id": poll.pk, "question": poll.question, "multiple": poll.multiple, "closed": closed,
+                "closes_at": poll.closes_at.isoformat() if poll.closes_at else None,
+                "options": [{"id": o.pk, "text": o.text, "votes": counts.get(o.pk, 0)} for o in poll.options.all()],
+                "voters": voters, "member_count": poll.conversation.participants.count(),
+                "creator_id": poll.creator_id}
+    except Exception:
+        logger.exception("Could not summarise poll for message %s", message.pk)
+        return None
+
+
+def _withdrawal_summary(message):
+    """State of a group withdrawal request card. Read fresh each time, so an approved one shows as paid."""
+    if message.message_type != "withdrawal":
+        return None
+    try:
+        r = message.withdrawal
+        ledger = r.conversation.group_ledger
+        return {"id": r.pk, "status": r.status, "amount": str(r.amount), "symbol": ledger.currency.symbol,
+                "currency": ledger.currency.code, "note": r.note, "required": r.required,
+                "requester_id": r.requester_id, "requester_username": r.requester.username,
+                "approver_ids": list(r.approvals.values_list("user_id", flat=True))}
+    except Exception:
+        logger.exception("Could not summarise withdrawal for message %s", message.pk)
         return None
 
 
@@ -153,6 +192,8 @@ def serialize_message(message):
         "payment": _payment_summary(message),
         "request": _request_summary(message),
         "collection": _collection_summary(message),
+        "poll": _poll_summary(message),
+        "withdrawal": _withdrawal_summary(message),
         "reactions": reaction_summary(message),
         "expires_iso": message.expires_at.isoformat() if message.expires_at else None,
         "sender_star": message.sender_id in star_user_ids() if message.sender_id else False,

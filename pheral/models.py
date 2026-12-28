@@ -336,6 +336,12 @@ class Conversation(models.Model):
     # Groups: a link anyone can use to join, and an "announcements only" switch for admins.
     invite_code = models.CharField(max_length=24, unique=True, null=True, blank=True)
     only_admins_post = models.BooleanField(default=False)
+    # Class groups: a school class (school, department, level, session). All blank for ordinary groups.
+    is_class = models.BooleanField(default=False)
+    school = models.CharField(max_length=120, blank=True, default="")
+    department = models.CharField(max_length=120, blank=True, default="")
+    level = models.CharField(max_length=20, blank=True, default="")
+    class_session = models.CharField(max_length=20, blank=True, default="")
     # Disappearing messages: 0 = off, else the number of seconds a NEW message lives.
     disappear_seconds = models.PositiveIntegerField(default=0)
 
@@ -400,6 +406,8 @@ class Message(models.Model):
         AGENT = "agent", "Agent"
         REQUEST = "request", "Payment request"
         COLLECTION = "collection", "Group collection"
+        POLL = "poll", "Poll"
+        WITHDRAWAL = "withdrawal", "Group withdrawal request"
 
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="messages")
     sender = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="messages")
@@ -511,6 +519,8 @@ class GroupLedger(models.Model):
     currency = models.ForeignKey(Currency, on_delete=models.PROTECT, related_name="group_ledgers")
     balance = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal("0.00"))
     withdrawal_fee = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal("0.00"))
+    # How many different admins must agree before money leaves the group balance (1 = one admin can withdraw alone).
+    approvals_required = models.PositiveSmallIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1575,6 +1585,75 @@ class CollectionPayment(models.Model):
 
     def __str__(self):
         return f"{self.user_id} paid {self.amount} into collection {self.collection_id}"
+
+
+class WithdrawalRequest(models.Model):
+    """An admin asks to take money out of a group balance that needs more than one admin's approval."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Waiting for approval"
+        PAID = "paid", "Approved and paid"
+        DECLINED = "declined", "Declined"
+        FAILED = "failed", "Could not be paid"
+
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="withdrawal_requests")
+    requester = models.ForeignKey(User, on_delete=models.CASCADE, related_name="withdrawal_requests")
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    note = models.CharField(max_length=140, blank=True, default="")
+    required = models.PositiveSmallIntegerField(default=2)          # approvals needed when it was asked
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
+    message = models.OneToOneField("Message", on_delete=models.SET_NULL, null=True, blank=True, related_name="withdrawal")
+    decided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    reference = models.CharField(max_length=30, blank=True, default="")      # of the payout, once paid
+    created_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Withdrawal request {self.pk}: {self.amount} ({self.status})"
+
+
+class WithdrawalApproval(models.Model):
+    request = models.ForeignKey(WithdrawalRequest, on_delete=models.CASCADE, related_name="approvals")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="withdrawal_approvals")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["request", "user"], name="unique_withdrawal_approval")]
+
+
+class Poll(models.Model):
+    """A question with options, posted into a group. Every member can vote."""
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="polls")
+    creator = models.ForeignKey(User, on_delete=models.CASCADE, related_name="polls_created")
+    question = models.CharField(max_length=200)
+    multiple = models.BooleanField(default=False)
+    closes_at = models.DateTimeField(null=True, blank=True)
+    is_closed = models.BooleanField(default=False)
+    message = models.OneToOneField("Message", on_delete=models.SET_NULL, null=True, blank=True, related_name="poll")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Poll {self.pk}: {self.question[:40]}"
+
+
+class PollOption(models.Model):
+    poll = models.ForeignKey(Poll, on_delete=models.CASCADE, related_name="options")
+    text = models.CharField(max_length=100)
+    position = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["position", "id"]
+
+
+class PollVote(models.Model):
+    poll = models.ForeignKey(Poll, on_delete=models.CASCADE, related_name="votes")
+    option = models.ForeignKey(PollOption, on_delete=models.CASCADE, related_name="votes")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="poll_votes")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["option", "user"], name="unique_poll_vote")]
+        indexes = [models.Index(fields=["poll", "user"], name="poll_vote_poll_user")]
 
 
 # ============================================================

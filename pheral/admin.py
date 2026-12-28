@@ -1541,3 +1541,24 @@ class UserReportAdmin(admin.ModelAdmin):
     list_filter = ("handled", "reason")
     search_fields = ("reported__username", "reporter__username", "details")
     raw_id_fields = ("reporter", "reported")
+
+
+# ---- Class groups: waiting withdrawals and polls (read-mostly, for support) ----
+from .models import Poll as _Poll, WithdrawalRequest as _WithdrawalRequest
+
+
+@admin.register(_WithdrawalRequest)
+class WithdrawalRequestAdmin(admin.ModelAdmin):
+    list_display = ("id", "conversation", "requester", "amount", "required", "status", "created_at", "decided_at")
+    list_filter = ("status",)
+    search_fields = ("conversation__name", "requester__username", "reference")
+    raw_id_fields = ("conversation", "requester", "decided_by", "message")
+    readonly_fields = ("created_at", "decided_at")
+
+
+@admin.register(_Poll)
+class PollAdmin(admin.ModelAdmin):
+    list_display = ("id", "question", "conversation", "creator", "multiple", "is_closed", "closes_at", "created_at")
+    list_filter = ("is_closed", "multiple")
+    search_fields = ("question", "conversation__name", "creator__username")
+    raw_id_fields = ("conversation", "creator", "message")
