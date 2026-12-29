@@ -2,8 +2,11 @@
 Pheral's Agent (v0): an ask-only helper. POST /api/v1/agent/chat/ {"message": "...", "history": [{"role": "user"|"assistant", "text": "..."}]}.
 
 Deliberately small and safe:
-  - It can only answer in text. It cannot move money, send messages, or read anyone's data.
-  - Only the person's typed question and the last few turns they sent are forwarded. No name, phone, balance, contacts or chats.
+  - It never acts by itself. It can PROPOSE three tasks (send a message, create a poll in a group, send money) and the app shows a
+    card; nothing happens until the person taps Confirm. Messages and polls then go through the normal chat and poll endpoints, and
+    money opens the normal Send screen pre-filled, so the person still reviews it and enters their 6-digit PIN there.
+  - The AI never sees contacts, chats, balances or anyone's account. It only gets what the person typed (and the last few turns).
+    It returns names as text; THIS server looks the names up among the person's own chats and contacts.
   - It is OFF until GEMINI_API_KEY is set on the server (returns 503 "agent_off").
   - Free users get 15 questions a day; Pheral Star members get 50 a day. A global daily cap keeps the whole
     feature inside the provider's free tier. On the free tier the provider may use prompts to improve its products, so the app
@@ -14,6 +17,8 @@ Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutt
 """
 import logging
 import os
+import re
+from decimal import Decimal, InvalidOperation
 
 import requests
 from django.core.cache import cache
@@ -22,6 +27,7 @@ from django.utils import timezone
 from rest_framework.response import Response
 
 from .api import Base, err
+from .models import Contact, Conversation, ConversationParticipant, User
 from .star_core import is_star
 
 log = logging.getLogger(__name__)
@@ -39,7 +45,8 @@ WHO YOU ARE
 WHAT YOU DO
 - You answer general questions on any topic at all (school, work, coding, writing, science, history, health basics, money, tech, culture, sports, religion, entertainment, anything), exactly like a capable general assistant, and you also answer questions about Pheral. Do not say a question is outside your scope just because it is not about Pheral.
 - Answer in short, plain English, or simple Pidgin if the person writes in Pidgin. Keep answers under 150 words unless they ask for more.
-- You can only give information. You cannot send money, send messages, change settings or look up anyone's account. If asked to, say you can't do that yet and tell them where in the app they can do it themselves.
+- You can do three tasks by calling tools: send_message (a message to one person or one group), create_poll (a poll in one group) and send_money (naira to one person). You never carry them out yourself: the person always sees a card and taps Confirm, and money also needs their 6-digit PIN. Only call a tool when the person clearly asks for that task and you have everything needed (who, and the text, or the question and options, or the amount). If something is missing or unclear, ask a short question instead. Do one task at a time. Never invent a recipient, an amount or message text the person did not give you. Amounts are in naira unless they say otherwise.
+- You cannot change settings, read anyone's chats or look up anyone's account. For those, say you can't do that and tell them where in the app they can do it themselves.
 - If you are not sure, say so. Never invent facts, fees, limits or dates about Pheral.
 
 SAFETY RULES
@@ -61,6 +68,152 @@ FACTS ABOUT PHERAL (only say what is written here; for anything else about Phera
 - Pheral's idea: why chat on one app, pay on another, and have neither made for us? Pheral puts a fast messenger and a small wallet together, built in Nigeria for how people actually talk and spend. The values are fast and live, money must always add up, and made for here (naira first, built for the phones and networks we have).
 - Roadmap: now, the first beta; next, campuses with class groups, dues and everyday money; soon, agents inside conversations; later, more of Africa and then the world. Do not promise dates beyond this.
 - Pheral was founded on 2 November 2026. The invite-only beta starts on 30 December 2026, and the public launch is planned for 21 January 2027. Plans can change, so say "planned" for the launch date. Teddy is the sole founder. Never invent co-founders, investors, numbers of users, funding or partnerships."""
+
+
+TOOLS = [{"functionDeclarations": [
+    {"name": "send_message",
+     "description": "Propose sending a text message to one person or one group. The person must confirm before it is sent.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username of the person, or the name of the group."},
+         "is_group": {"type": "BOOLEAN", "description": "True if the recipient is a group."},
+         "text": {"type": "STRING", "description": "The exact message to send, written as the person would say it."}},
+      "required": ["recipient", "text"]}},
+    {"name": "create_poll",
+     "description": "Propose creating a poll in one group. The person must confirm before it is posted.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "group": {"type": "STRING", "description": "Name of the group."},
+         "question": {"type": "STRING"},
+         "options": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Between 2 and 8 choices."},
+         "days": {"type": "INTEGER", "description": "Optional. How many days the poll stays open."}},
+      "required": ["group", "question", "options"]}},
+    {"name": "send_money",
+     "description": "Propose sending naira to one person. The person reviews it and enters their PIN themselves.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username of the person."},
+         "amount": {"type": "NUMBER", "description": "Whole naira."},
+         "note": {"type": "STRING", "description": "Optional short note for the payment."}},
+      "required": ["recipient", "amount"]}},
+]}]
+
+
+class Unresolved(Exception):
+    """The name couldn't be matched; the message is shown to the person as the agent's reply."""
+
+
+def _norm(t):
+    return re.sub(r"\s+", " ", str(t or "").strip().lstrip("@")).lower()
+
+
+def _find_people(user, name):
+    """People the user already chats with or has saved, matching the name. Returns [(User, conversation_id or None)]."""
+    n = _norm(name)
+    if not n:
+        return []
+    found = {}
+    rows = (ConversationParticipant.objects
+            .filter(conversation__participants__user=user, conversation__conversation_type=Conversation.ConversationType.DIRECT,
+                    conversation__is_active=True)
+            .exclude(user=user).select_related("user", "conversation"))
+    for r in rows:
+        u = r.user
+        if n == u.username.lower() or n in (u.display_name or "").lower() or n in u.username.lower():
+            found[u.pk] = (u, r.conversation_id)
+    for c in Contact.objects.filter(owner=user).select_related("contact_user"):
+        u = c.contact_user
+        if n == (c.nickname or "").lower() or n in (c.nickname or "").lower():
+            found.setdefault(u.pk, (u, None))
+    people = list(found.values())
+    exact = [p for p in people if n == p[0].username.lower() or n == (p[0].display_name or "").lower()]
+    if len(exact) == 1:
+        return exact
+    if not people:
+        u = User.objects.filter(username__iexact=n).exclude(pk=user.pk).first()
+        if u:
+            conv = (ConversationParticipant.objects
+                    .filter(user=u, conversation__conversation_type=Conversation.ConversationType.DIRECT,
+                            conversation__participants__user=user).values_list("conversation_id", flat=True).first())
+            return [(u, conv)]
+    return people
+
+
+def _one_person(user, name):
+    people = _find_people(user, name)
+    if not people:
+        raise Unresolved(f"I couldn't find \"{name}\" in your chats or contacts. Try their @username.")
+    if len(people) > 1:
+        names = ", ".join(f"{p[0].display_name or p[0].username} (@{p[0].username})" for p in people[:5])
+        raise Unresolved(f"I found more than one match: {names}. Which one do you mean?")
+    return people[0]
+
+
+def _one_group(user, name):
+    n = _norm(name)
+    qs = Conversation.objects.filter(conversation_type=Conversation.ConversationType.GROUP, is_active=True,
+                                     participants__user=user).distinct()
+    groups = [g for g in qs if n and n in (g.name or "").lower()]
+    exact = [g for g in groups if n == (g.name or "").lower()]
+    if len(exact) == 1:
+        groups = exact
+    if not groups:
+        raise Unresolved(f"I couldn't find a group called \"{name}\" among your groups.")
+    if len(groups) > 1:
+        raise Unresolved("I found more than one group: " + ", ".join(g.name for g in groups[:5]) + ". Which one do you mean?")
+    return groups[0]
+
+
+def _fmt_naira(a):
+    return "\u20a6{:,}".format(a)
+
+
+def _build_action(user, call):
+    """Turn the AI's tool call into (reply_text, action_dict). Raises Unresolved or ValueError for the person-facing problem."""
+    name, args = call.get("name"), call.get("args") or {}
+    if name == "send_message":
+        text = str(args.get("text") or "").strip()
+        if not text or len(text) > 1000:
+            raise Unresolved("What should the message say? Keep it under 1000 characters.")
+        if args.get("is_group"):
+            g = _one_group(user, args.get("recipient"))
+            part = ConversationParticipant.objects.filter(conversation=g, user=user).first()
+            if g.only_admins_post and not (part and part.is_admin):
+                raise Unresolved(f"Only admins can post in {g.name}, so I can't send there for you.")
+            who, conv_id = g.name, g.pk
+        else:
+            u, conv_id = _one_person(user, args.get("recipient"))
+            if conv_id is None:
+                raise Unresolved(f"You don't have a chat with {u.display_name or u.username} yet. Start one from New chat first.")
+            who = u.display_name or u.username
+        return f'Ready to send this to {who}. Tap Confirm to send it.', {
+            "type": "send_message", "conversation_id": conv_id, "to": who, "text": text, "group": bool(args.get("is_group"))}
+    if name == "create_poll":
+        g = _one_group(user, args.get("group"))
+        question = str(args.get("question") or "").strip()[:200]
+        opts = [str(o).strip()[:100] for o in (args.get("options") or []) if str(o).strip()]
+        if not question or not (2 <= len(opts) <= 8):
+            raise Unresolved("A poll needs a question and between 2 and 8 options. What are the options?")
+        days = args.get("days")
+        try:
+            days = int(days) if days not in (None, "") else None
+        except (TypeError, ValueError):
+            days = None
+        if days is not None and not (1 <= days <= 30):
+            days = None
+        return f"Ready to post this poll in {g.name}. Tap Confirm to post it.", {
+            "type": "create_poll", "conversation_id": g.pk, "to": g.name, "question": question, "options": opts, "days": days}
+    if name == "send_money":
+        try:
+            amt = Decimal(str(args.get("amount")))
+        except (InvalidOperation, TypeError):
+            raise Unresolved("How much should I send?")
+        if amt <= 0 or amt != amt.to_integral_value() or amt > 999_999_999:
+            raise Unresolved("I can only prepare whole-naira amounts, for example 5000.")
+        u, _ = _one_person(user, args.get("recipient"))
+        who = u.display_name or u.username
+        note = str(args.get("note") or "").strip()[:100]
+        amount = int(amt)
+        return (f"Ready to send {_fmt_naira(amount)} to {who}. Tap Confirm and you'll review it and enter your PIN.", {
+            "type": "send_money", "username": u.username, "to": who, "amount": amount, "note": note})
+    raise Unresolved("I can't do that task yet.")
 
 
 def _key():
@@ -136,7 +289,8 @@ class AgentChatView(Base):
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": contents,
-            "generationConfig": {"maxOutputTokens": 400, "temperature": 0.3},
+            "generationConfig": {"maxOutputTokens": 600, "temperature": 0.3},
+            "tools": TOOLS,
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{_model()}:generateContent"
         try:
@@ -148,11 +302,22 @@ class AgentChatView(Base):
             # Never log the key or the question; the status code is enough to debug.
             log.warning("agent_chat: provider returned %s", r.status_code)
             return err("unavailable", "Pheral's Agent couldn't answer. Please try again.", 502)
+        reply, call = "", None
         try:
-            cand = r.json()["candidates"][0]
-            reply = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
-        except (KeyError, IndexError, TypeError, ValueError):
-            reply = ""
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            reply = "".join(p.get("text", "") for p in parts).strip()
+            call = next((p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")), None)
+        except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+            pass
+        if call:
+            try:
+                reply, action = _build_action(request.user, call)
+            except Unresolved as e:
+                return Response({"reply": str(e)})
+            except Exception:
+                log.exception("agent_chat: could not prepare an action")
+                return Response({"reply": "I couldn't prepare that. Please try again."})
+            return Response({"reply": reply, "action": action})
         if not reply:
             return err("unavailable", "Pheral's Agent couldn't answer that. Try asking another way.", 502)
         return Response({"reply": reply})
