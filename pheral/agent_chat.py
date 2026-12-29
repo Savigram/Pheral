@@ -291,18 +291,22 @@ class AgentChatView(Base):
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": contents,
-            "generationConfig": {"maxOutputTokens": 600, "temperature": 0.3},
+            "generationConfig": {"maxOutputTokens": 1500, "temperature": 0.3},
             "tools": TOOLS,
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{_model()}:generateContent"
         try:
             r = requests.post(url, json=body, headers={"x-goog-api-key": key}, timeout=20)
-        except requests.RequestException:
-            log.warning("agent_chat: provider unreachable")
+        except requests.RequestException as e:
+            log.warning("agent_chat: provider unreachable: %s", type(e).__name__)
             return err("unavailable", "Pheral's Agent couldn't answer. Please try again.", 502)
         if r.status_code != 200:
             # Never log the key or the question; the status code is enough to debug.
-            log.warning("agent_chat: provider returned %s", r.status_code)
+            try:
+                why = str(r.json().get("error", {}).get("message", ""))[:300]
+            except ValueError:
+                why = ""
+            log.warning("agent_chat: provider returned %s model=%s why=%s", r.status_code, _model(), why)
             return err("unavailable", "Pheral's Agent couldn't answer. Please try again.", 502)
         reply, call = "", None
         try:
