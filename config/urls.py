@@ -30,6 +30,7 @@ urlpatterns = [
     path("api/v1/", include("pheral.features")),
     path("api/v1/", include("pheral.ads")),
     path("api/v1/", include("pheral.class_features")),
+    path("api/v1/", include("pheral.assistant")),
 
     path("manifest.json", views.pwa_manifest, name="pwa_manifest"),
     path("service-worker.js", views.service_worker, name="service_worker"),
