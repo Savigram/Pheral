@@ -18,6 +18,7 @@ Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutt
 import logging
 import os
 import re
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 import requests
@@ -45,7 +46,7 @@ WHO YOU ARE
 WHAT YOU DO
 - You answer general questions on any topic at all (school, work, coding, writing, science, history, health basics, money, tech, culture, sports, religion, entertainment, anything), exactly like a capable general assistant, and you also answer questions about Pheral. Do not say a question is outside your scope just because it is not about Pheral.
 - Answer in short, plain English, or simple Pidgin if the person writes in Pidgin. Keep answers under 150 words unless they ask for more.
-- You can do three tasks by calling tools: send_message (a message to one person or one group), create_poll (a poll in one group) and send_money (naira to one person). You never carry them out yourself: the person always sees a card and taps Confirm, and money also needs their 6-digit PIN. Only call a tool when the person clearly asks for that task and you have everything needed (who, and the text, or the question and options, or the amount). If something is missing or unclear, ask a short question instead. Do one task at a time. Never invent a recipient, an amount or message text the person did not give you. Amounts are in naira unless they say otherwise.
+- You can prepare tasks by calling tools: send_message, create_poll, send_money, request_money, start_collection (money collection in a group), create_group, start_chat, open_bills (airtime or data), set_alarm and set_reminder. You never carry them out yourself: the person always sees a card and taps Confirm, and anything involving money also needs their 6-digit PIN on the normal screens. Only call a tool when the person clearly asks for that task and you have everything needed (who, the text or amount, the time). If something is missing or unclear, ask a short question instead. Do one task at a time. For reminders and alarms, work out the exact date and time from the current time you are given. Never invent a recipient, an amount or message text the person did not give you. Amounts are in naira unless they say otherwise.
 - You cannot change settings, read anyone's chats or look up anyone's account. For those, say you can't do that and tell them where in the app they can do it themselves.
 - If you are not sure, say so. Never invent facts, fees, limits or dates about Pheral.
 
@@ -86,6 +87,50 @@ TOOLS = [{"functionDeclarations": [
          "options": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Between 2 and 8 choices."},
          "days": {"type": "INTEGER", "description": "Optional. How many days the poll stays open."}},
       "required": ["group", "question", "options"]}},
+    {"name": "request_money",
+     "description": "Propose asking one person to pay the user some naira. The person must confirm first.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username of the person being asked to pay."},
+         "amount": {"type": "NUMBER", "description": "Whole naira."},
+         "note": {"type": "STRING", "description": "Optional short reason."}},
+      "required": ["recipient", "amount"]}},
+    {"name": "start_collection",
+     "description": "Propose starting a money collection in one group, such as class dues. The person must confirm first.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "group": {"type": "STRING", "description": "Name of the group."},
+         "title": {"type": "STRING", "description": "What the money is for."},
+         "amount_each": {"type": "NUMBER", "description": "Optional whole naira each member pays."},
+         "days": {"type": "INTEGER", "description": "Optional. How many days it stays open."}},
+      "required": ["group", "title"]}},
+    {"name": "create_group",
+     "description": "Propose creating a new group chat with some people the user already chats with or has saved.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "name": {"type": "STRING"},
+         "members": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Names or @usernames of the people to add."}},
+      "required": ["name", "members"]}},
+    {"name": "start_chat",
+     "description": "Propose opening a chat with one person (creating it if needed).",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username."}},
+      "required": ["recipient"]}},
+    {"name": "open_bills",
+     "description": "Propose opening the airtime or data purchase screen.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "kind": {"type": "STRING", "description": "airtime or data."}},
+      "required": ["kind"]}},
+    {"name": "set_alarm",
+     "description": "Propose setting an alarm on the person's phone clock for the next time it is that clock time.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "hour": {"type": "INTEGER", "description": "0 to 23."},
+         "minute": {"type": "INTEGER", "description": "0 to 59."},
+         "label": {"type": "STRING", "description": "Optional label."}},
+      "required": ["hour", "minute"]}},
+    {"name": "set_reminder",
+     "description": "Propose a reminder notification at an exact local date and time.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "text": {"type": "STRING", "description": "What to remind the person about."},
+         "when": {"type": "STRING", "description": "Local date and time as YYYY-MM-DDTHH:MM, in the person's own time zone."}},
+      "required": ["text", "when"]}},
     {"name": "send_money",
      "description": "Propose sending naira to one person. The person reviews it and enters their PIN themselves.",
      "parameters": {"type": "OBJECT", "properties": {
@@ -165,7 +210,25 @@ def _fmt_naira(a):
     return "\u20a6{:,}".format(a)
 
 
-def _build_action(user, call):
+def _whole_naira(value):
+    try:
+        amt = Decimal(str(value))
+    except (InvalidOperation, TypeError):
+        raise Unresolved("How much is it? Give me an amount in naira.")
+    if amt <= 0 or amt != amt.to_integral_value() or amt > 999_999_999:
+        raise Unresolved("I can only prepare whole-naira amounts, for example 5000.")
+    return int(amt)
+
+
+def _parse_local(value):
+    """YYYY-MM-DDTHH:MM (seconds and fractions allowed) as a naive datetime, or None."""
+    try:
+        return datetime.fromisoformat(str(value).strip()[:19])
+    except ValueError:
+        return None
+
+
+def _build_action(user, call, now=None):
     """Turn the AI's tool call into (reply_text, action_dict). Raises Unresolved or ValueError for the person-facing problem."""
     name, args = call.get("name"), call.get("args") or {}
     if name == "send_message":
@@ -213,6 +276,70 @@ def _build_action(user, call):
         amount = int(amt)
         return (f"Ready to send {_fmt_naira(amount)} to {who}. Tap Confirm and you'll review it and enter your PIN.", {
             "type": "send_money", "username": u.username, "to": who, "amount": amount, "note": note})
+    if name == "request_money":
+        amount = _whole_naira(args.get("amount"))
+        u, _ = _one_person(user, args.get("recipient"))
+        who = u.display_name or u.username
+        note = str(args.get("note") or "").strip()[:100]
+        return (f"Ready to ask {who} for {_fmt_naira(amount)}. Tap Confirm to open the request.", {
+            "type": "request_money", "username": u.username, "to": who, "amount": amount, "note": note})
+    if name == "start_collection":
+        g = _one_group(user, args.get("group"))
+        title = str(args.get("title") or "").strip()[:100]
+        if not title:
+            raise Unresolved("What is the collection for?")
+        each = _whole_naira(args.get("amount_each")) if args.get("amount_each") not in (None, "", 0) else None
+        days = args.get("days")
+        try:
+            days = int(days) if days not in (None, "") else None
+        except (TypeError, ValueError):
+            days = None
+        if days is not None and not (1 <= days <= 90):
+            days = None
+        return f"Ready to start this collection in {g.name}. Tap Confirm to post it.", {
+            "type": "start_collection", "conversation_id": g.pk, "to": g.name, "title": title, "amount_each": each, "days": days}
+    if name == "create_group":
+        gname = str(args.get("name") or "").strip()[:100]
+        members = [str(m).strip() for m in (args.get("members") or []) if str(m).strip()][:20]
+        if not gname or not members:
+            raise Unresolved("What should the group be called, and who should be in it?")
+        usernames, shown = [], []
+        for m in members:
+            u, _ = _one_person(user, m)
+            if u.username not in usernames:
+                usernames.append(u.username)
+                shown.append(u.display_name or u.username)
+        return f"Ready to create {gname} with {', '.join(shown)}. Tap Confirm to create it.", {
+            "type": "create_group", "to": gname, "name": gname, "usernames": usernames, "members": shown}
+    if name == "start_chat":
+        u, _ = _one_person(user, args.get("recipient"))
+        who = u.display_name or u.username
+        return f"Ready to open a chat with {who}.", {"type": "start_chat", "username": u.username, "to": who}
+    if name == "open_bills":
+        kind = "data" if str(args.get("kind")).lower().startswith("d") else "airtime"
+        return f"I'll open the {kind} screen. You'll choose the network and enter your PIN there.", {
+            "type": "open_bills", "kind": kind, "to": "Buy " + kind}
+    if name == "set_alarm":
+        try:
+            hour, minute = int(args.get("hour")), int(args.get("minute"))
+        except (TypeError, ValueError):
+            raise Unresolved("What time should the alarm be?")
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise Unresolved("That isn't a valid time. What time should the alarm be?")
+        label = str(args.get("label") or "").strip()[:60]
+        t = datetime(2000, 1, 1, hour, minute).strftime("%I:%M %p").lstrip("0")
+        return f"Ready to set an alarm for {t}.", {
+            "type": "set_alarm", "hour": hour, "minute": minute, "label": label, "to": t}
+    if name == "set_reminder":
+        text = str(args.get("text") or "").strip()[:200]
+        when = _parse_local(args.get("when"))
+        if not text or when is None:
+            raise Unresolved("What should I remind you about, and when?")
+        if now is not None and when <= now:
+            raise Unresolved("That time has already passed. When should I remind you?")
+        shown = when.strftime("%a %d %b, %I:%M %p").replace(" 0", " ")
+        return f"Ready to remind you on {shown}.", {
+            "type": "set_reminder", "text": text, "when": when.strftime("%Y-%m-%dT%H:%M"), "to": shown}
     raise Unresolved("I can't do that task yet.")
 
 
@@ -287,9 +414,14 @@ class AgentChatView(Base):
         if _count("all") > _limit("AGENT_GLOBAL_DAILY", 800):
             return err("busy", "Pheral's Agent is busy right now. Please try again later.", 429)
 
+        now = _parse_local(request.data.get("now"))
+        system = SYSTEM_PROMPT
+        if now is not None:
+            system += ("\n\nThe person's current local date and time is " + now.strftime("%A %d %B %Y, %H:%M") +
+                       ". Use it to turn words like today, tomorrow or Friday into exact dates.")
         contents = _clean_history(request.data.get("history")) + [{"role": "user", "parts": [{"text": text}]}]
         body = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "systemInstruction": {"parts": [{"text": system}]},
             "contents": contents,
             "generationConfig": {"maxOutputTokens": 1500, "temperature": 0.3},
             "tools": TOOLS,
@@ -317,7 +449,7 @@ class AgentChatView(Base):
             pass
         if call:
             try:
-                reply, action = _build_action(request.user, call)
+                reply, action = _build_action(request.user, call, now)
             except Unresolved as e:
                 return Response({"reply": str(e), "left": left})
             except Exception:
