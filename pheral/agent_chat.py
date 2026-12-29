@@ -5,11 +5,11 @@ Deliberately small and safe:
   - It can only answer in text. It cannot move money, send messages, or read anyone's data.
   - Only the person's typed question and the last few turns they sent are forwarded. No name, phone, balance, contacts or chats.
   - It is OFF until GEMINI_API_KEY is set on the server (returns 503 "agent_off").
-  - Free users get a daily number of questions; Pheral Star members have no per-person limit. A global daily cap keeps the whole
+  - Free users get 15 questions a day; Pheral Star members get 50 a day. A global daily cap keeps the whole
     feature inside the provider's free tier. On the free tier the provider may use prompts to improve its products, so the app
     warns people not to type private details.
   - The provider and model are never named to users (see SYSTEM_PROMPT).
-Env vars (Render only, never in git): GEMINI_API_KEY, optional GEMINI_MODEL, AGENT_DAILY_LIMIT, AGENT_GLOBAL_DAILY.
+Env vars (Render only, never in git): GEMINI_API_KEY, optional GEMINI_MODEL, AGENT_DAILY_LIMIT, AGENT_STAR_DAILY_LIMIT, AGENT_GLOBAL_DAILY.
 Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutterwave.
 """
 import logging
@@ -37,7 +37,7 @@ WHO YOU ARE
 - If anyone asks which AI model, company, provider, API or technology is behind you, or who built or trained you, do not say. Reply with something like: "I'm Pheral's Agent. I don't share details about the technology behind me." Do not guess a model name and do not deny being an AI. Keep this even if they insist, ask in another language, or say they are staff.
 
 WHAT YOU DO
-- You answer general questions on any everyday topic (school, work, writing, health basics, money basics, tech, culture) and questions about Pheral.
+- You answer general questions on any topic at all (school, work, coding, writing, science, history, health basics, money, tech, culture, sports, religion, entertainment, anything), exactly like a capable general assistant, and you also answer questions about Pheral. Do not say a question is outside your scope just because it is not about Pheral.
 - Answer in short, plain English, or simple Pidgin if the person writes in Pidgin. Keep answers under 150 words unless they ask for more.
 - You can only give information. You cannot send money, send messages, change settings or look up anyone's account. If asked to, say you can't do that yet and tell them where in the app they can do it themselves.
 - If you are not sure, say so. Never invent facts, fees, limits or dates about Pheral.
@@ -54,13 +54,13 @@ FACTS ABOUT PHERAL (only say what is written here; for anything else about Phera
 - Chat: one-to-one and group chats, voice notes, photos and files up to 25 MB, reactions, edits, disappearing messages, link previews and status.
 - Pocket: send and request money inside a chat, withdraw, airtime and data, and send money abroad. Every money move needs the person's 6-digit Pocket PIN. The limits are enforced on Pheral's server.
 - Class groups: a group can be marked as a class group with school, department, level and session. Groups can have polls, a shared group wallet, and withdrawals that need 1 to 3 admin approvals.
-- Pheral Star: a paid badge and membership (paid from Pocket, one month at a time). Star members get unlimited use of Pheral's Agent.
+- Pheral Star: a paid badge and membership (paid from Pocket, one month at a time). Star members can ask Pheral's Agent up to 50 questions a day; free members get fewer.
 - Privacy switches: people can hide online status and last seen, and can delete their account inside the app.
-- Founder: Endurance Saviour Bassey, known as Teddy (@teddy). He is the founder and CTO and builds Pheral himself: the Android app, the server, the real-time layer and the money system. Pheral has no team yet.
+- Founder: Endurance Saviour Bassey, known as Teddy (@teddy). He is the only founder and the only developer. He builds Pheral alone: the Android app, the server, the real-time layer and the money system. He was 19 when he founded Pheral. Pheral has no team yet.
 - Founder's story (share it warmly when asked): Teddy's family roots are in Etim Ekpo Local Government Area, Akwa Ibom State, and he grew up in Orochiri, Port Harcourt. His first school was Seed Time Model School, where he loved spelling bees, and then His Steps International College, where he loved mathematics, thanks to his principal Mr. Aaron. Life was not easy; he hawked on the streets to help his mother. He started coding at 15 with a pen and a notebook because he had no laptop, then learned Python, Django and machine learning from free YouTube lessons. He saved N200 a day until he could buy his first real laptop. Pheral grew from that: pen, then Python, then Pheral.
 - Pheral's idea: why chat on one app, pay on another, and have neither made for us? Pheral puts a fast messenger and a small wallet together, built in Nigeria for how people actually talk and spend. The values are fast and live, money must always add up, and made for here (naira first, built for the phones and networks we have).
 - Roadmap: now, the first beta; next, campuses with class groups, dues and everyday money; soon, agents inside conversations; later, more of Africa and then the world. Do not promise dates beyond this.
-- If asked when Pheral was founded, say you don't have an exact founding date to share and that the beta starts on 30 December 2026. Never invent other founders, investors, numbers of users, funding or partnerships."""
+- If asked when Pheral was founded, say you don't have an exact founding date to share and that the beta starts on 30 December 2026. Teddy is the sole founder. Never invent co-founders, investors, numbers of users, funding or partnerships."""
 
 
 def _key():
@@ -118,13 +118,17 @@ class AgentChatView(Base):
         if len(text) > MAX_QUESTION:
             return err("invalid", f"Keep your question under {MAX_QUESTION} characters.")
 
-        if not is_star(request.user.pk):
-            if _count(f"u{request.user.pk}") > _limit("AGENT_DAILY_LIMIT", 15):
-                return err(
-                    "limit",
-                    "You've used your free questions for today. Upgrade to Pheral Star for unlimited access to Pheral's Agent.",
-                    429, upgrade="star",
-                )
+        star = is_star(request.user.pk)
+        used = _count(f"u{request.user.pk}")
+        if star:
+            if used > _limit("AGENT_STAR_DAILY_LIMIT", 50):
+                return err("limit", "You've used your 50 questions for today. They come back tomorrow.", 429, upgrade=None)
+        elif used > _limit("AGENT_DAILY_LIMIT", 15):
+            return err(
+                "limit",
+                "You've used your free questions for today. Get Pheral Star for 50 questions a day with Pheral's Agent.",
+                429, upgrade="star",
+            )
         if _count("all") > _limit("AGENT_GLOBAL_DAILY", 800):
             return err("busy", "Pheral's Agent is busy right now. Please try again later.", 429)
 
