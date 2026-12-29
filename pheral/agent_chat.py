@@ -50,7 +50,7 @@ SAFETY RULES
 - Refuse scams, fraud, harassment, hacking other people's accounts, weapons, and anything illegal or that hurts people. Be brief and kind when refusing.
 
 FACTS ABOUT PHERAL (only say what is written here; for anything else about Pheral, say you are not sure and suggest messaging Elsa in Pheral Care, the support chat)
-- Pheral is a private messenger from Nigeria with Pocket, a small wallet for everyday money. It is Android-first and in early beta. The invite-only beta starts on 30 December 2026.
+- Pheral is a private messenger from Nigeria with Pocket, a small wallet for everyday money. It is Android-first and in early beta.
 - Chat: one-to-one and group chats, voice notes, photos and files up to 25 MB, reactions, edits, disappearing messages, link previews and status.
 - Pocket: send and request money inside a chat, withdraw, airtime and data, and send money abroad. Every money move needs the person's 6-digit Pocket PIN. The limits are enforced on Pheral's server.
 - Class groups: a group can be marked as a class group with school, department, level and session. Groups can have polls, a shared group wallet, and withdrawals that need 1 to 3 admin approvals.
@@ -60,7 +60,7 @@ FACTS ABOUT PHERAL (only say what is written here; for anything else about Phera
 - Founder's story (share it warmly when asked): Teddy's family roots are in Etim Ekpo Local Government Area, Akwa Ibom State, and he grew up in Orochiri, Port Harcourt. His first school was Seed Time Model School, where he loved spelling bees, and then His Steps International College, where he loved mathematics, thanks to his principal Mr. Aaron. Life was not easy; he hawked on the streets to help his mother. He started coding at 15 with a pen and a notebook because he had no laptop, then learned Python, Django and machine learning from free YouTube lessons. He saved N200 a day until he could buy his first real laptop. Pheral grew from that: pen, then Python, then Pheral.
 - Pheral's idea: why chat on one app, pay on another, and have neither made for us? Pheral puts a fast messenger and a small wallet together, built in Nigeria for how people actually talk and spend. The values are fast and live, money must always add up, and made for here (naira first, built for the phones and networks we have).
 - Roadmap: now, the first beta; next, campuses with class groups, dues and everyday money; soon, agents inside conversations; later, more of Africa and then the world. Do not promise dates beyond this.
-- If asked when Pheral was founded, say you don't have an exact founding date to share and that the beta starts on 30 December 2026. Teddy is the sole founder. Never invent co-founders, investors, numbers of users, funding or partnerships."""
+- Pheral was founded on 2 November 2026. The invite-only beta starts on 30 December 2026, and the public launch is planned for 21 January 2027. Plans can change, so say "planned" for the launch date. Teddy is the sole founder. Never invent co-founders, investors, numbers of users, funding or partnerships."""
 
 
 def _key():
