@@ -373,8 +373,19 @@ class GroupAdminToggleView(Base):
                                        conversation=conversation, user__username__iexact=username)
             if target.is_admin and len(admins) <= 1:
                 return err("last_admin", "A group needs at least one admin.")
+            if target.is_admin:
+                # Withdrawals can need several admins: never leave fewer admins than the group asks for.
+                ledger = getattr(conversation, "group_ledger", None)
+                needed = getattr(ledger, "approvals_required", 1) or 1
+                if len(admins) - 1 < needed:
+                    return err("needs_admins", f"This group needs {needed} admins to approve withdrawals. Lower that first.", 409)
             target.is_admin = not target.is_admin
             target.save(update_fields=["is_admin"])
+        # Said in the chat so every member can see who got, or lost, admin rights.
+        group_ops.system_message(
+            conversation, request.user,
+            f"@{request.user.username} made @{target.user.username} an admin" if target.is_admin
+            else f"@{request.user.username} removed @{target.user.username} as admin")
         return Response(member_json(target))
 
 
