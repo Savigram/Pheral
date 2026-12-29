@@ -273,10 +273,12 @@ class AgentChatView(Base):
 
         star = is_star(request.user.pk)
         used = _count(f"u{request.user.pk}")
+        cap = _limit("AGENT_STAR_DAILY_LIMIT", 50) if star else _limit("AGENT_DAILY_LIMIT", 15)
+        left = max(0, cap - used)
         if star:
-            if used > _limit("AGENT_STAR_DAILY_LIMIT", 50):
+            if used > cap:
                 return err("limit", "You've used your 50 questions for today. They come back tomorrow.", 429, upgrade=None)
-        elif used > _limit("AGENT_DAILY_LIMIT", 15):
+        elif used > cap:
             return err(
                 "limit",
                 "You've used your free questions for today. Get Pheral Star for 50 questions a day with Pheral's Agent.",
@@ -313,14 +315,14 @@ class AgentChatView(Base):
             try:
                 reply, action = _build_action(request.user, call)
             except Unresolved as e:
-                return Response({"reply": str(e)})
+                return Response({"reply": str(e), "left": left})
             except Exception:
                 log.exception("agent_chat: could not prepare an action")
-                return Response({"reply": "I couldn't prepare that. Please try again."})
-            return Response({"reply": reply, "action": action})
+                return Response({"reply": "I couldn't prepare that. Please try again.", "left": left})
+            return Response({"reply": reply, "action": action, "left": left})
         if not reply:
             return err("unavailable", "Pheral's Agent couldn't answer that. Try asking another way.", 502)
-        return Response({"reply": reply})
+        return Response({"reply": reply, "left": left})
 
 
 urlpatterns = [
