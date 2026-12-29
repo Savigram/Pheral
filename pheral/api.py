@@ -1743,6 +1743,31 @@ class DevicesView(Base):
         return Response(status=204)
 
 
+class AppConfigView(Public):
+    """
+    Lets old installs find out they must update. Public (no login), cheap, and never throttled so a shared
+    mobile IP cannot lock people out of it. Set on the server: APP_MIN_VERSION (installs below it are told to
+    update; 0 = nobody is forced), APP_LATEST_VERSION (a soft nudge) and APP_UPDATE_URL (where to get the app).
+    The numbers are the app's versionCode, which is the GitHub Actions run number of its build.
+    """
+    throttle_classes = []
+
+    def get(self, request):
+        import os
+
+        def num(name):
+            try:
+                return max(0, int(os.environ.get(name, "0") or 0))
+            except ValueError:
+                return 0
+
+        return Response({
+            "min_version": num("APP_MIN_VERSION"),
+            "latest_version": num("APP_LATEST_VERSION"),
+            "update_url": os.environ.get("APP_UPDATE_URL", ""),
+        })
+
+
 class WsTicketView(Base):
     """Single-use, 30-second ticket for the WebSocket URL, so the JWT never appears in server logs."""
     def post(self, request):
@@ -1899,5 +1924,6 @@ urlpatterns = [
     path("notifications/", NotificationsView.as_view()),
     path("devices/", DevicesView.as_view()),
     path("ws-ticket/", WsTicketView.as_view()),
+    path("app-config/", AppConfigView.as_view()),
     path("fees/", FeesView.as_view()),
 ]
