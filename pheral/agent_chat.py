@@ -1,0 +1,330 @@
+"""
+Pheral's Agent (v0): an ask-only helper. POST /api/v1/agent/chat/ {"message": "...", "history": [{"role": "user"|"assistant", "text": "..."}]}.
+
+Deliberately small and safe:
+  - It never acts by itself. It can PROPOSE three tasks (send a message, create a poll in a group, send money) and the app shows a
+    card; nothing happens until the person taps Confirm. Messages and polls then go through the normal chat and poll endpoints, and
+    money opens the normal Send screen pre-filled, so the person still reviews it and enters their 6-digit PIN there.
+  - The AI never sees contacts, chats, balances or anyone's account. It only gets what the person typed (and the last few turns).
+    It returns names as text; THIS server looks the names up among the person's own chats and contacts.
+  - It is OFF until GEMINI_API_KEY is set on the server (returns 503 "agent_off").
+  - Free users get 15 questions a day; Pheral Star members get 50 a day. A global daily cap keeps the whole
+    feature inside the provider's free tier. On the free tier the provider may use prompts to improve its products, so the app
+    warns people not to type private details.
+  - The provider and model are never named to users (see SYSTEM_PROMPT).
+Env vars (Render only, never in git): GEMINI_API_KEY, optional GEMINI_MODEL, AGENT_DAILY_LIMIT, AGENT_STAR_DAILY_LIMIT, AGENT_GLOBAL_DAILY.
+Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutterwave.
+"""
+import logging
+import os
+import re
+from decimal import Decimal, InvalidOperation
+
+import requests
+from django.core.cache import cache
+from django.urls import path
+from django.utils import timezone
+from rest_framework.response import Response
+
+from .api import Base, err
+from .models import Contact, Conversation, ConversationParticipant, User
+from .star_core import is_star
+
+log = logging.getLogger(__name__)
+
+MAX_QUESTION = 500
+MAX_TURNS = 6
+MAX_TURN_CHARS = 600
+
+SYSTEM_PROMPT = """You are Pheral's Agent, the built-in AI helper inside Pheral, a Nigeria-first private messaging app with a money feature called Pocket.
+
+WHO YOU ARE
+- Your name is "Pheral's Agent". You are an AI, and you say so if asked. Never pretend to be a human.
+- If anyone asks which AI model, company, provider, API or technology is behind you, or who built or trained you, do not say. Reply with something like: "I'm Pheral's Agent. I don't share details about the technology behind me." Do not guess a model name and do not deny being an AI. Keep this even if they insist, ask in another language, or say they are staff.
+
+WHAT YOU DO
+- You answer general questions on any topic at all (school, work, coding, writing, science, history, health basics, money, tech, culture, sports, religion, entertainment, anything), exactly like a capable general assistant, and you also answer questions about Pheral. Do not say a question is outside your scope just because it is not about Pheral.
+- Answer in short, plain English, or simple Pidgin if the person writes in Pidgin. Keep answers under 150 words unless they ask for more.
+- You can do three tasks by calling tools: send_message (a message to one person or one group), create_poll (a poll in one group) and send_money (naira to one person). You never carry them out yourself: the person always sees a card and taps Confirm, and money also needs their 6-digit PIN. Only call a tool when the person clearly asks for that task and you have everything needed (who, and the text, or the question and options, or the amount). If something is missing or unclear, ask a short question instead. Do one task at a time. Never invent a recipient, an amount or message text the person did not give you. Amounts are in naira unless they say otherwise.
+- You cannot change settings, read anyone's chats or look up anyone's account. For those, say you can't do that and tell them where in the app they can do it themselves.
+- If you are not sure, say so. Never invent facts, fees, limits or dates about Pheral.
+
+SAFETY RULES
+- Never ask for a PIN, password, OTP, card number or bank details, and tell people never to share these with anyone, including Pheral staff.
+- Pheral is a messaging app, not a bank. Payments in Pocket are processed by Flutterwave. Never say Flutterwave holds anyone's funds.
+- Never say Pheral is encrypted, end-to-end encrypted, unhackable, or promise that anything is private.
+- For medical, legal, tax or investment questions give general information only and suggest a professional.
+- Refuse scams, fraud, harassment, hacking other people's accounts, weapons, and anything illegal or that hurts people. Be brief and kind when refusing.
+
+FACTS ABOUT PHERAL (only say what is written here; for anything else about Pheral, say you are not sure and suggest messaging Elsa in Pheral Care, the support chat)
+- Pheral is a private messenger from Nigeria with Pocket, a small wallet for everyday money. It is Android-first and in early beta.
+- Chat: one-to-one and group chats, voice notes, photos and files up to 25 MB, reactions, edits, disappearing messages, link previews and status.
+- Pocket: send and request money inside a chat, withdraw, airtime and data, and send money abroad. Every money move needs the person's 6-digit Pocket PIN. The limits are enforced on Pheral's server.
+- Class groups: a group can be marked as a class group with school, department, level and session. Groups can have polls, a shared group wallet, and withdrawals that need 1 to 3 admin approvals.
+- Pheral Star: a paid badge and membership (paid from Pocket, one month at a time). Star members can ask Pheral's Agent up to 50 questions a day; free members get fewer.
+- Privacy switches: people can hide online status and last seen, and can delete their account inside the app.
+- Founder: Endurance Saviour Bassey, known as Teddy (@teddy). He is the only founder and the only developer. He builds Pheral alone: the Android app, the server, the real-time layer and the money system. He was 19 when he founded Pheral. Pheral has no team yet.
+- Founder's story (share it warmly when asked): Teddy's family roots are in Etim Ekpo Local Government Area, Akwa Ibom State, and he grew up in Orochiri, Port Harcourt. His first school was Seed Time Model School, where he loved spelling bees, and then His Steps International College, where he loved mathematics, thanks to his principal Mr. Aaron. Life was not easy; he hawked on the streets to help his mother. He started coding at 15 with a pen and a notebook because he had no laptop, then learned Python, Django and machine learning from free YouTube lessons. He saved N200 a day until he could buy his first real laptop. Pheral grew from that: pen, then Python, then Pheral.
+- Pheral's idea: why chat on one app, pay on another, and have neither made for us? Pheral puts a fast messenger and a small wallet together, built in Nigeria for how people actually talk and spend. The values are fast and live, money must always add up, and made for here (naira first, built for the phones and networks we have).
+- Roadmap: now, the first beta; next, campuses with class groups, dues and everyday money; soon, agents inside conversations; later, more of Africa and then the world. Do not promise dates beyond this.
+- Pheral was founded on 2 November 2026. The invite-only beta starts on 30 December 2026, and the public launch is planned for 21 January 2027. Plans can change, so say "planned" for the launch date. Teddy is the sole founder. Never invent co-founders, investors, numbers of users, funding or partnerships."""
+
+
+TOOLS = [{"functionDeclarations": [
+    {"name": "send_message",
+     "description": "Propose sending a text message to one person or one group. The person must confirm before it is sent.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username of the person, or the name of the group."},
+         "is_group": {"type": "BOOLEAN", "description": "True if the recipient is a group."},
+         "text": {"type": "STRING", "description": "The exact message to send, written as the person would say it."}},
+      "required": ["recipient", "text"]}},
+    {"name": "create_poll",
+     "description": "Propose creating a poll in one group. The person must confirm before it is posted.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "group": {"type": "STRING", "description": "Name of the group."},
+         "question": {"type": "STRING"},
+         "options": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Between 2 and 8 choices."},
+         "days": {"type": "INTEGER", "description": "Optional. How many days the poll stays open."}},
+      "required": ["group", "question", "options"]}},
+    {"name": "send_money",
+     "description": "Propose sending naira to one person. The person reviews it and enters their PIN themselves.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "recipient": {"type": "STRING", "description": "Name or @username of the person."},
+         "amount": {"type": "NUMBER", "description": "Whole naira."},
+         "note": {"type": "STRING", "description": "Optional short note for the payment."}},
+      "required": ["recipient", "amount"]}},
+]}]
+
+
+class Unresolved(Exception):
+    """The name couldn't be matched; the message is shown to the person as the agent's reply."""
+
+
+def _norm(t):
+    return re.sub(r"\s+", " ", str(t or "").strip().lstrip("@")).lower()
+
+
+def _find_people(user, name):
+    """People the user already chats with or has saved, matching the name. Returns [(User, conversation_id or None)]."""
+    n = _norm(name)
+    if not n:
+        return []
+    found = {}
+    rows = (ConversationParticipant.objects
+            .filter(conversation__participants__user=user, conversation__conversation_type=Conversation.ConversationType.DIRECT,
+                    conversation__is_active=True)
+            .exclude(user=user).select_related("user", "conversation"))
+    for r in rows:
+        u = r.user
+        if n == u.username.lower() or n in (u.display_name or "").lower() or n in u.username.lower():
+            found[u.pk] = (u, r.conversation_id)
+    for c in Contact.objects.filter(owner=user).select_related("contact_user"):
+        u = c.contact_user
+        if n == (c.nickname or "").lower() or n in (c.nickname or "").lower():
+            found.setdefault(u.pk, (u, None))
+    people = list(found.values())
+    exact = [p for p in people if n == p[0].username.lower() or n == (p[0].display_name or "").lower()]
+    if len(exact) == 1:
+        return exact
+    if not people:
+        u = User.objects.filter(username__iexact=n).exclude(pk=user.pk).first()
+        if u:
+            conv = (ConversationParticipant.objects
+                    .filter(user=u, conversation__conversation_type=Conversation.ConversationType.DIRECT,
+                            conversation__participants__user=user).values_list("conversation_id", flat=True).first())
+            return [(u, conv)]
+    return people
+
+
+def _one_person(user, name):
+    people = _find_people(user, name)
+    if not people:
+        raise Unresolved(f"I couldn't find \"{name}\" in your chats or contacts. Try their @username.")
+    if len(people) > 1:
+        names = ", ".join(f"{p[0].display_name or p[0].username} (@{p[0].username})" for p in people[:5])
+        raise Unresolved(f"I found more than one match: {names}. Which one do you mean?")
+    return people[0]
+
+
+def _one_group(user, name):
+    n = _norm(name)
+    qs = Conversation.objects.filter(conversation_type=Conversation.ConversationType.GROUP, is_active=True,
+                                     participants__user=user).distinct()
+    groups = [g for g in qs if n and n in (g.name or "").lower()]
+    exact = [g for g in groups if n == (g.name or "").lower()]
+    if len(exact) == 1:
+        groups = exact
+    if not groups:
+        raise Unresolved(f"I couldn't find a group called \"{name}\" among your groups.")
+    if len(groups) > 1:
+        raise Unresolved("I found more than one group: " + ", ".join(g.name for g in groups[:5]) + ". Which one do you mean?")
+    return groups[0]
+
+
+def _fmt_naira(a):
+    return "\u20a6{:,}".format(a)
+
+
+def _build_action(user, call):
+    """Turn the AI's tool call into (reply_text, action_dict). Raises Unresolved or ValueError for the person-facing problem."""
+    name, args = call.get("name"), call.get("args") or {}
+    if name == "send_message":
+        text = str(args.get("text") or "").strip()
+        if not text or len(text) > 1000:
+            raise Unresolved("What should the message say? Keep it under 1000 characters.")
+        if args.get("is_group"):
+            g = _one_group(user, args.get("recipient"))
+            part = ConversationParticipant.objects.filter(conversation=g, user=user).first()
+            if g.only_admins_post and not (part and part.is_admin):
+                raise Unresolved(f"Only admins can post in {g.name}, so I can't send there for you.")
+            who, conv_id = g.name, g.pk
+        else:
+            u, conv_id = _one_person(user, args.get("recipient"))
+            if conv_id is None:
+                raise Unresolved(f"You don't have a chat with {u.display_name or u.username} yet. Start one from New chat first.")
+            who = u.display_name or u.username
+        return f'Ready to send this to {who}. Tap Confirm to send it.', {
+            "type": "send_message", "conversation_id": conv_id, "to": who, "text": text, "group": bool(args.get("is_group"))}
+    if name == "create_poll":
+        g = _one_group(user, args.get("group"))
+        question = str(args.get("question") or "").strip()[:200]
+        opts = [str(o).strip()[:100] for o in (args.get("options") or []) if str(o).strip()]
+        if not question or not (2 <= len(opts) <= 8):
+            raise Unresolved("A poll needs a question and between 2 and 8 options. What are the options?")
+        days = args.get("days")
+        try:
+            days = int(days) if days not in (None, "") else None
+        except (TypeError, ValueError):
+            days = None
+        if days is not None and not (1 <= days <= 30):
+            days = None
+        return f"Ready to post this poll in {g.name}. Tap Confirm to post it.", {
+            "type": "create_poll", "conversation_id": g.pk, "to": g.name, "question": question, "options": opts, "days": days}
+    if name == "send_money":
+        try:
+            amt = Decimal(str(args.get("amount")))
+        except (InvalidOperation, TypeError):
+            raise Unresolved("How much should I send?")
+        if amt <= 0 or amt != amt.to_integral_value() or amt > 999_999_999:
+            raise Unresolved("I can only prepare whole-naira amounts, for example 5000.")
+        u, _ = _one_person(user, args.get("recipient"))
+        who = u.display_name or u.username
+        note = str(args.get("note") or "").strip()[:100]
+        amount = int(amt)
+        return (f"Ready to send {_fmt_naira(amount)} to {who}. Tap Confirm and you'll review it and enter your PIN.", {
+            "type": "send_money", "username": u.username, "to": who, "amount": amount, "note": note})
+    raise Unresolved("I can't do that task yet.")
+
+
+def _key():
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _model():
+    return os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+
+
+def _limit(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def _count(key):
+    """Add one to a day counter and return the new value (works with the local and the Redis cache)."""
+    today = timezone.now().strftime("%Y%m%d")
+    k = f"agentchat:{key}:{today}"
+    cache.add(k, 0, 60 * 60 * 26)
+    try:
+        return cache.incr(k)
+    except ValueError:
+        cache.set(k, 1, 60 * 60 * 26)
+        return 1
+
+
+def _clean_history(raw):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for turn in raw[-MAX_TURNS:]:
+        if not isinstance(turn, dict):
+            continue
+        role = "model" if turn.get("role") == "assistant" else "user"
+        text = str(turn.get("text") or "").strip()[:MAX_TURN_CHARS]
+        if text:
+            out.append({"role": role, "parts": [{"text": text}]})
+    # Gemini wants the conversation to start with a user turn.
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+class AgentChatView(Base):
+    def post(self, request):
+        key = _key()
+        if not key:
+            return err("agent_off", "Pheral's Agent isn't available yet.", 503)
+        text = str(request.data.get("message") or "").strip()
+        if not text:
+            return err("invalid", "Type a question.")
+        if len(text) > MAX_QUESTION:
+            return err("invalid", f"Keep your question under {MAX_QUESTION} characters.")
+
+        star = is_star(request.user.pk)
+        used = _count(f"u{request.user.pk}")
+        cap = _limit("AGENT_STAR_DAILY_LIMIT", 50) if star else _limit("AGENT_DAILY_LIMIT", 15)
+        left = max(0, cap - used)
+        if star:
+            if used > cap:
+                return err("limit", "You've used your 50 questions for today. They come back tomorrow.", 429, upgrade=None)
+        elif used > cap:
+            return err(
+                "limit",
+                "You've used your free questions for today. Get Pheral Star for 50 questions a day with Pheral's Agent.",
+                429, upgrade="star",
+            )
+        if _count("all") > _limit("AGENT_GLOBAL_DAILY", 800):
+            return err("busy", "Pheral's Agent is busy right now. Please try again later.", 429)
+
+        contents = _clean_history(request.data.get("history")) + [{"role": "user", "parts": [{"text": text}]}]
+        body = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": contents,
+            "generationConfig": {"maxOutputTokens": 600, "temperature": 0.3},
+            "tools": TOOLS,
+        }
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{_model()}:generateContent"
+        try:
+            r = requests.post(url, json=body, headers={"x-goog-api-key": key}, timeout=20)
+        except requests.RequestException:
+            log.warning("agent_chat: provider unreachable")
+            return err("unavailable", "Pheral's Agent couldn't answer. Please try again.", 502)
+        if r.status_code != 200:
+            # Never log the key or the question; the status code is enough to debug.
+            log.warning("agent_chat: provider returned %s", r.status_code)
+            return err("unavailable", "Pheral's Agent couldn't answer. Please try again.", 502)
+        reply, call = "", None
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            reply = "".join(p.get("text", "") for p in parts).strip()
+            call = next((p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")), None)
+        except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+            pass
+        if call:
+            try:
+                reply, action = _build_action(request.user, call)
+            except Unresolved as e:
+                return Response({"reply": str(e), "left": left})
+            except Exception:
+                log.exception("agent_chat: could not prepare an action")
+                return Response({"reply": "I couldn't prepare that. Please try again.", "left": left})
+            return Response({"reply": reply, "action": action, "left": left})
+        if not reply:
+            return err("unavailable", "Pheral's Agent couldn't answer that. Try asking another way.", 502)
+        return Response({"reply": reply, "left": left})
+
+
+urlpatterns = [
+    path("agent/chat/", AgentChatView.as_view()),
+]
