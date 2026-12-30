@@ -420,6 +420,15 @@ def _count(key):
         return 1
 
 
+def _peek(key):
+    """Read a day counter without adding to it."""
+    today = timezone.now().strftime("%Y%m%d")
+    try:
+        return int(cache.get(f"agentchat:{key}:{today}") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _clean_history(raw):
     out = []
     if not isinstance(raw, list):
@@ -435,6 +444,15 @@ def _clean_history(raw):
     while out and out[0]["role"] != "user":
         out.pop(0)
     return out
+
+
+class AgentUsageView(Base):
+    """How many questions are left today. Reading this does not use one up."""
+
+    def get(self, request):
+        star = is_star(request.user.pk)
+        cap = _limit("AGENT_STAR_DAILY_LIMIT", 50) if star else _limit("AGENT_DAILY_LIMIT", 15)
+        return Response({"left": max(0, cap - _peek(f"u{request.user.pk}")), "cap": cap})
 
 
 class AgentChatView(Base):
@@ -598,5 +616,6 @@ class AgentSummarizeView(Base):
 
 urlpatterns = [
     path("agent/chat/", AgentChatView.as_view()),
+    path("agent/usage/", AgentUsageView.as_view()),
     path("agent/summarize/", AgentSummarizeView.as_view()),
 ]
