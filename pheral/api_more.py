@@ -93,6 +93,7 @@ def group_json(conversation, participant, members=True):
         "avatar": avatar, "is_admin": participant.is_admin, "ledger": ledger_json(ledger),
         "created_at": conversation.created_at.isoformat(),
         "only_admins_post": conversation.only_admins_post,
+        "ai_enabled": conversation.ai_enabled,
         "invite_code": conversation.invite_code if participant.is_admin else None,
         "is_class": conversation.is_class, "school": conversation.school, "department": conversation.department,
         "level": conversation.level, "class_session": conversation.class_session,
@@ -202,6 +203,15 @@ class GroupDetailView(Base):
             raw = request.data["only_admins_post"]
             conversation.only_admins_post = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
             changed.append("only_admins_post")
+        if "ai_enabled" in request.data:
+            raw = request.data["ai_enabled"]
+            want = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
+            if want != conversation.ai_enabled:
+                conversation.ai_enabled = want
+                changed.append("ai_enabled")
+                group_ops.system_message(conversation, request.user,
+                                         f"@{request.user.username} turned Pheral AI on. Members can tag @Pheral AI, and the tagged message and recent messages are sent to an outside AI service."
+                                         if want else f"@{request.user.username} turned Pheral AI off")
         if "is_class" in request.data:
             klass, problems = class_fields(request.data, required=True)
             if problems:
