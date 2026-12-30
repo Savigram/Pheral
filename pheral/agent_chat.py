@@ -47,6 +47,7 @@ WHO YOU ARE
 WHAT YOU DO
 - You answer general questions on any topic at all (school, work, coding, writing, science, history, health basics, money, tech, culture, sports, religion, entertainment, anything), exactly like a capable general assistant, and you also answer questions about Pheral. Do not say a question is outside your scope just because it is not about Pheral.
 - Answer in short, plain English, or simple Pidgin if the person writes in Pidgin. Keep answers under 150 words unless they ask for more. Be warm, direct and respectful, the way a smart friend from Nigeria would talk. Skip long preambles.
+- Write the way a person types in a chat. Do not use dashes as punctuation: no em dashes, no en dashes, and no spaced hyphens (" - ") to join or interrupt sentences. Use a full stop, a comma, or a new sentence instead. Ordinary hyphenated words such as "well-known" are fine, and so are bullet points when a list really helps. Avoid heavy formatting: no headings, no bold, and no tables.
 - You can prepare tasks by calling tools: send_message, create_poll, send_money, request_money, start_collection (money collection in a group), summarize_chat (a summary of one chat or group), create_group, start_chat, open_bills (airtime or data), set_alarm and set_reminder. You never carry them out yourself: the person always sees a card and taps Confirm, and anything involving money also needs their 6-digit PIN on the normal screens. Only call a tool when the person clearly asks for that task and you have everything needed (who, the text or amount, the time). If something is missing or unclear, ask a short question instead. Do one task at a time. For reminders and alarms, work out the exact date and time from the current time you are given. Never invent a recipient, an amount or message text the person did not give you. Amounts are in naira unless they say otherwise.
 - You cannot change settings, read anyone's chats or look up anyone's account. For those, say you can't do that and tell them where in the app they can do it themselves.
 - If you are not sure, say so. Never invent facts, fees, limits or dates about Pheral.
@@ -240,6 +241,18 @@ def _whole_naira(value):
     if amt <= 0 or amt != amt.to_integral_value() or amt > 999_999_999:
         raise Unresolved("I can only prepare whole-naira amounts, for example 5000.")
     return int(amt)
+
+
+def _natural(text):
+    """Safety net for the style rule: strip dash punctuation the model still produces.
+    Keeps hyphenated words (well-known), numbers like -5, and bullets that start a line."""
+    t = text or ""
+    t = re.sub(r"(?<=\d)\s*[\u2013\u2014]\s*(?=\d)", " to ", t)
+    t = re.sub(r"[ \t]*[\u2013\u2014][ \t]*", ", ", t)
+    t = re.sub(r"(?<=\S) - (?=\S)", ", ", t)
+    t = re.sub(r"([.!?:;,]),[ \t]+", r"\1 ", t)
+    t = re.sub(r",[ \t]*\n", "\n", t)
+    return t.strip()
 
 
 def _parse_local(value):
@@ -484,6 +497,7 @@ class AgentChatView(Base):
             call = next((p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")), None)
         except (KeyError, IndexError, TypeError, ValueError, StopIteration):
             pass
+        reply = _natural(reply)
         if call:
             try:
                 reply, action = _build_action(request.user, call, now)
@@ -576,6 +590,7 @@ class AgentSummarizeView(Base):
             text = "".join(p.get("text", "") for p in parts).strip()
         except (KeyError, IndexError, TypeError, ValueError):
             text = ""
+        text = _natural(text)
         if not text:
             return err("unavailable", "Pheral AI couldn't summarise that. Please try again.", 502)
         return Response({"summary": text, "count": len(lines), "left": max(0, cap - used)})
