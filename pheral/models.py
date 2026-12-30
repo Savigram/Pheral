@@ -336,6 +336,8 @@ class Conversation(models.Model):
     # Groups: a link anyone can use to join, and an "announcements only" switch for admins.
     invite_code = models.CharField(max_length=24, unique=True, null=True, blank=True)
     only_admins_post = models.BooleanField(default=False)
+    # Groups: an admin lets members tag @Pheral AI in this group.
+    ai_enabled = models.BooleanField(default=False)
     # Class groups: a school class (school, department, level, session). All blank for ordinary groups.
     is_class = models.BooleanField(default=False)
     school = models.CharField(max_length=120, blank=True, default="")
