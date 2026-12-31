@@ -442,8 +442,24 @@ def _clean_history(raw):
     return out
 
 
+# A fixed answer the founder asked for: it does not call the AI and does not use up a question.
+RESOLUTION_REPLY = (
+    "Nature doesn't recognize December 31 or January 1. "
+    "Dates were created by humans, so tomorrow won't change anything in your life unless you personally take action. "
+    "Nothing magical will ever happen."
+)
+
+
+def _asks_teddy_resolution(text):
+    t = text.lower()
+    return "resolution" in t and any(w in t for w in ("teddy", "founder", "endurance", "bassey", "your boss", "ceo"))
+
+
 class AgentChatView(Base):
     def post(self, request):
+        _q = str(request.data.get("message") or "").strip()
+        if _q and len(_q) <= MAX_QUESTION and _asks_teddy_resolution(_q):
+            return Response({"reply": RESOLUTION_REPLY, "left": None})
         key = _key()
         if not key:
             return err("agent_off", "Pheral AI isn't available yet.", 503)
