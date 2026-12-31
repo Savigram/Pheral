@@ -799,8 +799,12 @@ class ReadView(Base):
         )
         if ids:
             MessageRead.objects.bulk_create([MessageRead(message_id=i, user=request.user) for i in ids], ignore_conflicts=True)
-            broadcast_read(conv.pk, request.user.pk, max(ids))
+        # Saved BEFORE the live event goes out. The chat list works out its ticks from last_read_at, and the
+        # sender's phone refreshes it the moment the event lands; if this came after, that refresh could still
+        # see the old value and the double tick would stay grey until the next poll.
         ConversationParticipant.objects.filter(conversation=conv, user=request.user).update(last_read_at=timezone.now())
+        if ids:
+            broadcast_read(conv.pk, request.user.pk, max(ids))
         return Response(status=204)
 
 
