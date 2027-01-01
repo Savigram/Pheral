@@ -8,6 +8,7 @@ from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.layers import get_channel_layer
 from django.contrib.auth import get_user_model
+from django.db.models import Q
 from django.urls import reverse
 from django.utils import timezone
 
@@ -241,7 +242,8 @@ def send_prepared(conversation_id, payload, user_ids):
         sends = [layer.group_send(f"chat_{conversation_id}", {"type": "chat_message_event", **payload})]
         sends += [
             layer.group_send(inbox_group(user_id),
-                             {"type": "inbox_event", "conversation_id": conversation_id, "message": payload})
+                             {"type": "inbox_event", "conversation_id": conversation_id, "message": payload,
+                              "small": len(user_ids) <= LIVE_SMALL_CHAT_LIMIT})
             for user_id in user_ids
         ]
         results = await asyncio.gather(*sends, return_exceptions=True)
@@ -368,6 +370,47 @@ def notify_inbox_delivered(conversation_id, receiver_id):
             )
     except Exception:
         logger.exception("notify_inbox_delivered failed")
+
+
+def notify_presence(user_id, online):
+    """
+    Tell the people this user has a direct chat with, and who are online right now, that they came online or
+    went offline, so the "online" line in the chat header changes at once instead of at the next check.
+    Nothing goes out if this user hides their status, and never to someone who hides theirs or is blocked.
+    Sync-only (touches the ORM).
+    """
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        from . import presence_core
+        from .models import Block, User
+        me = User.objects.filter(pk=user_id).values("username", "hide_presence", "last_seen").first()
+        if not me or me["hide_presence"]:
+            return
+        conv_ids = ConversationParticipant.objects.filter(
+            user_id=user_id, conversation__conversation_type=Conversation.ConversationType.DIRECT,
+            conversation__is_active=True).values_list("conversation_id", flat=True)
+        peers = list(ConversationParticipant.objects.filter(conversation_id__in=list(conv_ids))
+                     .exclude(user_id=user_id).filter(user__hide_presence=False)
+                     .values_list("user_id", flat=True).distinct()[:200])
+        peers = [p for p in peers if presence_core.is_online(p)]
+        if not peers:
+            return
+        blocked = set()
+        for a, b in Block.objects.filter(Q(blocker_id=user_id, blocked_id__in=peers) | Q(blocked_id=user_id, blocker_id__in=peers)).values_list("blocker_id", "blocked_id"):
+            blocked.add(a)
+            blocked.add(b)
+        seen = me["last_seen"].isoformat() if me["last_seen"] else None
+        for p in peers:
+            if p in blocked:
+                continue
+            async_to_sync(layer.group_send)(
+                inbox_group(p),
+                {"type": "inbox_presence_event", "username": me["username"], "online": bool(online), "last_seen": seen},
+            )
+    except Exception:
+        logger.exception("notify_presence failed")
 
 
 # ----------------------------------------------------------------
@@ -795,6 +838,7 @@ class InboxConsumer(AsyncWebsocketConsumer):
             else:
                 presence_core.mark_offline(self.user_id)
             presence_core.touch_last_seen(self.user_id)
+            notify_presence(self.user_id, online)
         except Exception:
             logger.exception("presence update failed")
 
@@ -913,6 +957,29 @@ class InboxConsumer(AsyncWebsocketConsumer):
             "kind": "message",
             "conversation_id": event["conversation_id"],
             "message": event["message"],
+        }))
+        # The message is now on this person's open app: that is the grey double tick for the sender, so it
+        # does not have to wait for the phone to ask. Small chats only, and never for your own messages.
+        try:
+            sender_id = (event.get("message") or {}).get("sender_id")
+            if event.get("small") and self.user_id and sender_id and sender_id != self.user_id:
+                await self.mark_delivered(event["conversation_id"])
+        except Exception:
+            logger.exception("mark_delivered failed")
+
+    @database_sync_to_async
+    def mark_delivered(self, conversation_id):
+        n = ConversationParticipant.objects.filter(conversation_id=conversation_id, user_id=self.user_id) \
+            .update(last_delivered_at=timezone.now())
+        if n:
+            notify_inbox_delivered(conversation_id, self.user_id)
+
+    async def inbox_presence_event(self, event):
+        await self.send(text_data=json.dumps({
+            "kind": "presence",
+            "username": event["username"],
+            "online": event["online"],
+            "last_seen": event["last_seen"],
         }))
 
     async def inbox_typing_event(self, event):
